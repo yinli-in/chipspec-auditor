@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chipspec-auditor"
+version = "0.1.0"
+description = "Datasheet-driven schematic and PCB layout auditor skill for JLCEDA Pro / EasyEDA Pro"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+
+[project.scripts]
+chipspec-auditor = "chipspec_auditor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "spec_id": "ch340n_sop8",
+  "part_name": "CH340N",
+  "manufacturer": "WCH (南京沁恒微电子)",
+  "category": "usb_uart",
+  "package": "SOP-8",
+  "match": {
+    "lcsc_parts": ["C2977777"],
+    "manufacturer_parts": ["CH340N"],
+    "footprint_hints": ["SOP-8", "SOIC-8"]
+  },
+  "datasheet": {
+    "document": "WCH CH340 Datasheet (CH340DS1)",
+    "revision": "CH340DS1",
+    "url": "https://www.wch.cn/downloads/CH340DS1_PDF.html",
+    "verified_by_human": true
+  },
+  "pins": {
+    "1": { "name": "UD+", "role": "usb_dp", "description": "USB Data Positive line" },
+    "2": { "name": "UD-", "role": "usb_dm", "description": "USB Data Negative line" },
+    "3": { "name": "GND", "role": "gnd", "description": "Public ground" },
+    "4": { "name": "RTS#", "role": "io", "description": "MODEM output / RTS#" },
+    "5": { "name": "VCC", "role": "power_in", "description": "Power supply input (3.3V or 5V)" },
+    "6": { "name": "TXD", "role": "uart_tx", "description": "Serial data output" },
+    "7": { "name": "RXD", "role": "uart_rx", "description": "Serial data input" },
+    "8": { "name": "V3", "role": "vref_ldo", "description": "3.3V power node: tie to VCC at 3.3V, or decouple to GND at 5V" }
+  },
+  "rules": [
+    {
+      "id": "CH340N_GND_CONN",
+      "domain": "schematic",
+      "kind": "pin_must_connect_gnd",
+      "title": "GND 引脚 (Pin 3) 须连接至系统地网络",
+      "severity": "error",
+      "datasheet_ref": "WCH CH340DS1 Datasheet, Pin Description (SOP-8 CH340N)",
+      "params": { "pin": "3" }
+    },
+    {
+      "id": "CH340N_VCC_DECOUPLING",
+      "domain": "both",
+      "kind": "decoupling_cap",
+      "title": "电源脚 VCC (Pin 5) 须就近配置 >= 0.1uF 退耦电容 (建议 <= 4.0mm)",
+      "severity": "error",
+      "datasheet_ref": "WCH CH340DS1 Datasheet, Application Notes (Power Supply Decoupling)",
+      "params": {
+        "pin": "5",
+        "gnd_pin": "3",
+        "min_capacitance_uf": 0.1,
+        "max_distance_mm": 4.0,
+        "prefer_same_layer": true
+      }
+    },
+    {
+      "id": "CH340N_V3_MODE_RULE",
+      "domain": "both",
+      "kind": "v3_mode_decoupling",
+      "title": "V3 引脚 (Pin 8) 须按供电模式正确接法：3.3V 直连 VCC，5V 须就近接 >= 4.7nF 退耦电容至 GND",
+      "severity": "error",
+      "datasheet_ref": "WCH CH340DS1 Datasheet, Pin Description & Typical Application (V3 Pin)",
+      "params": {
+        "vcc_pin": "5",
+        "v3_pin": "8",
+        "gnd_pin": "3",
+        "min_capacitance_uf_5v": 0.0047,
+        "max_distance_mm": 4.0
+      }
+    }
+  ]
+}

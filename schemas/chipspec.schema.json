@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://chipspec-auditor.local/schemas/chipspec.schema.json",
+  "title": "ChipSpec",
+  "description": "Datasheet-backed hardware schematic & PCB layout specification pack for a specific IC orderable part and package.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "spec_id",
+    "part_name",
+    "manufacturer",
+    "package",
+    "match",
+    "datasheet",
+    "pins",
+    "rules"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "spec_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "part_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "manufacturer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "category": {
+      "type": "string",
+      "enum": ["ldo", "dcdc", "charger", "usb_uart", "mcu_module", "other"]
+    },
+    "package": {
+      "type": "string",
+      "minLength": 1
+    },
+    "match": {
+      "type": "object",
+      "required": ["lcsc_parts", "manufacturer_parts"],
+      "properties": {
+        "lcsc_parts": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^C[0-9]+$" }
+        },
+        "manufacturer_parts": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "footprint_hints": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "datasheet": {
+      "type": "object",
+      "required": ["document", "revision", "verified_by_human"],
+      "properties": {
+        "document": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "url": { "type": "string" },
+        "verified_by_human": { "type": "boolean" }
+      }
+    },
+    "pins": {
+      "type": "object",
+      "description": "Mapping from physical package pad number (string) to canonical pin metadata.",
+      "minProperties": 2,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["name", "role"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "role": {
+            "type": "string",
+            "enum": ["power_in", "power_out", "gnd", "enable", "feedback", "switch", "boot", "usb_dp", "usb_dm", "uart_tx", "uart_rx", "vref_ldo", "nc", "io", "other"]
+          },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "domain", "kind", "title", "datasheet_ref", "params"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z0-9_]+$" },
+          "domain": { "type": "string", "enum": ["schematic", "pcb_layout", "both"] },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "pin_not_floating",
+              "pin_must_connect_gnd",
+              "decoupling_cap",
+              "v3_mode_decoupling",
+              "feedback_divider"
+            ]
+          },
+          "title": { "type": "string", "minLength": 1 },
+          "severity": { "type": "string", "enum": ["error", "warning"] },
+          "datasheet_ref": { "type": "string", "minLength": 1 },
+          "params": { "type": "object" }
+        }
+      }
+    }
+  }
+}
