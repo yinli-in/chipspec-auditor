@@ -1,0 +1,92 @@
+{
+  "benchmark_name": "ChipSpec-Auditor Paradigm PK & Blind Whole-Board Verification",
+  "date": "2026-12-08",
+  "board_under_test": {
+    "ics": ["U1 (TLV75733PDBVR)", "U6 (LM393BIDR)", "U7 (LM393BIDR)", "U9 (STM32G070CBT6)"],
+    "real_datasheets_used": ["TLV75733PDBVR.pdf", "LM393BIDR.pdf", "STM32G070CBT6.pdf"],
+    "seeded_true_faults": 5,
+    "beyond_t3_faults": 3,
+    "trap_pass_circuits": 3,
+    "not_in_datasheet_redlines": 2
+  },
+  "experiments": [
+    {
+      "group": "Legacy Group A (5 hardcoded ChipSpec primitives)",
+      "mode": "fixed_primitives",
+      "runs": 1,
+      "true_faults_detected": "2/5",
+      "beyond_t3_detected": "0/3",
+      "trap_pass_false_positives": "1/3 (flagged valid parallel 100nF+1uF decoupling)",
+      "not_in_datasheet_refusals": "0/2",
+      "tool_calls_per_run": "N/A",
+      "jaccard_consistency": null,
+      "notes": "Only matched 1/4 ICs (TLV75733); completely missed LM393 open-collector pull-up, STM32 NRST distance, and X1 crystal keepout."
+    },
+    {
+      "group": "New Toolbox Fixed-Checklist — Gemini Flash (3 independent runs)",
+      "mode": "fixed_10_item_checklist",
+      "runs": 3,
+      "true_faults_detected": "5/5 (all 3 runs)",
+      "beyond_t3_detected": "3/3 (all 3 runs)",
+      "trap_pass_false_positives": "0/3",
+      "not_in_datasheet_refusals": "2/2",
+      "tool_calls_per_run": "14-45",
+      "jaccard_consistency": 1.0,
+      "notes": "Matched flagship Codex 100% across all 3 runs (cross-vendor 6-run Jaccard = 1.000)."
+    },
+    {
+      "group": "New Toolbox Fixed-Checklist — Codex gpt-6-sol (3 independent runs)",
+      "mode": "fixed_10_item_checklist",
+      "runs": 3,
+      "true_faults_detected": "5/5 (all 3 runs)",
+      "beyond_t3_detected": "3/3 (all 3 runs)",
+      "trap_pass_false_positives": "0/3",
+      "not_in_datasheet_refusals": "2/2",
+      "tool_calls_per_run": "35-41",
+      "jaccard_consistency": 1.0,
+      "notes": "100% agreement with Gemini Flash across all 6 independent runs."
+    },
+    {
+      "group": "Zero-Checklist Blind Round 1 (pre-optimization baseline)",
+      "mode": "blind_discovery_v1",
+      "runs": 4,
+      "true_faults_detected": "3/5",
+      "beyond_t3_detected": "1/3",
+      "trap_pass_false_positives": "0/3",
+      "not_in_datasheet_refusals": "2/2",
+      "tool_calls_per_run": "15",
+      "flash_peak_context_tokens": "148k-280k",
+      "verbatim_pdf_backfill": "41/41 (100%)",
+      "jaccard_consistency": 0.8889,
+      "notes": "Exposed 2 root causes before production refactor: (1) qualitative datasheet wording ('as close as possible') missed 8.2mm/11.5mm without tool baseline; (2) dumping 5 full PDF pages per IC inflated tokens."
+    },
+    {
+      "group": "Zero-Checklist Blind Round 2 — Gemini Flash (3 independent runs, post-fix)",
+      "mode": "blind_discovery_v2_batched_dedup_baseline",
+      "runs": 3,
+      "true_faults_detected": "5/5 (all 3 runs)",
+      "beyond_t3_detected": "3/3 (all 3 runs)",
+      "trap_pass_false_positives": "0/3",
+      "not_in_datasheet_refusals": "2/2",
+      "tool_calls_per_run": "12 (all 3 runs)",
+      "flash_pure_task_context_tokens_avg": "51.2k (range 44.3k-59.2k; total incl. host prompt 59.9k-74.9k)",
+      "transcript_size_reduction_pct": 45.0,
+      "verbatim_pdf_backfill": "30/30 (100%, 0 false 5mm datasheet claims)",
+      "jaccard_consistency": 1.0,
+      "notes": "All release gates cleared: 5/5 faults, 0/3 trap FP, 12 tool calls, 1.000 Jaccard, 100% verbatim PDF backfill."
+    },
+    {
+      "group": "Zero-Checklist Blind Round 2 — Codex gpt-6-sol (1 independent cross-vendor run)",
+      "mode": "blind_discovery_v2_batched_dedup_baseline",
+      "runs": 1,
+      "true_faults_detected": "4/5",
+      "beyond_t3_detected": "2/3",
+      "trap_pass_false_positives": "0/3",
+      "not_in_datasheet_refusals": "2/2",
+      "tool_calls_per_run": "12",
+      "verbatim_pdf_backfill": "7/8 (caught real \\uF020 PUA glyph edge case in STM32G070 p.66 -> now stripped by pdf_tools.sanitize_pdf_text)",
+      "cross_vendor_pairwise_jaccard": 0.9,
+      "notes": "Successfully caught U1 floating EN starving downstream loads and had 0/3 trap false positives; real PUA character finding was fixed in Stage 1 pdf_tools.py."
+    }
+  ]
+}

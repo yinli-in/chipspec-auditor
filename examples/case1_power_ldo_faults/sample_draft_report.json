@@ -1,0 +1,59 @@
+{
+  "board_name": "case1_power_ldo_before_faults",
+  "findings": [
+    {
+      "task_id": "U1_PIN1_IN_DECOUPLING",
+      "status": "PASS",
+      "pdf_id": "SAMPLE_TLV75733",
+      "datasheet_page": 2,
+      "quote_anchor": "Parallel high-frequency bypass capacitors",
+      "datasheet_requirement": "Datasheet qualitatively advises placing input bypass capacitors close to IN/GND and notes parallel HF + bulk decoupling improves noise rejection.",
+      "engineering_baseline": {
+        "metric": "local_decoupling_max_mm / bulk_cap_max_mm",
+        "limit_mm": "5.0 / 10.0",
+        "source": "tool_engineering_baseline"
+      },
+      "tool_evidence": {
+        "caps_to_gnd": ["C1_HF (100nF @ 1.50mm)", "C1_BULK (1uF @ 4.60mm)"],
+        "deterministic_layout_flag": "WITHIN_BASELINE",
+        "parallel_decoupling_ok": true
+      },
+      "reasoning": "Parallel decoupling protection confirms C1_HF (100nF) is 1.50mm and C1_BULK (1uF) is 4.60mm, satisfying the tool engineering baseline without false positive."
+    },
+    {
+      "task_id": "U1_PIN3_EN_CTRL",
+      "status": "FAIL",
+      "pdf_id": "SAMPLE_TLV75733",
+      "datasheet_page": 1,
+      "quote_anchor": "An internal pulldown disables the regulator when EN is left floating",
+      "datasheet_requirement": "Datasheet explicitly states an internal pulldown disables the regulator when EN is left floating; tie EN to IN if independent enable control is not used.",
+      "engineering_baseline": null,
+      "tool_evidence": {
+        "pin": "3",
+        "symbol": "EN",
+        "net": "",
+        "downstream_power_loads": [{"rail": "+3V3", "downstream_ics": ["U9(STM32G070CBT6)"]}]
+      },
+      "reasoning": "EN is floating while U1 OUT feeds +3V3 to active MCU U9; leaving EN unconnected will keep +3V3 disabled."
+    },
+    {
+      "task_id": "U1_PIN5_OUT_DECOUPLING",
+      "status": "FAIL",
+      "pdf_id": "SAMPLE_TLV75733",
+      "datasheet_page": 2,
+      "quote_anchor": "Place input and output ceramic capacitors as close as possible",
+      "datasheet_requirement": "Datasheet qualitatively requires placing the 1.0 uF output ceramic capacitor as close as possible to the OUT and GND pins.",
+      "engineering_baseline": {
+        "metric": "local_decoupling_max_mm",
+        "limit_mm": 5.0,
+        "source": "tool_engineering_baseline"
+      },
+      "tool_evidence": {
+        "nearest_cap": "C2 (1uF)",
+        "distance_mm": 8.2,
+        "deterministic_layout_flag": "EXCEEDS_BASELINE"
+      },
+      "reasoning": "Datasheet qualitatively asks to place the capacitor as close as possible; measured distance 8.20mm exceeds the tool engineering baseline of 5.0mm (not a datasheet number)."
+    }
+  ]
+}

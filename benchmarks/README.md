@@ -1,8 +1,41 @@
-# 多模型横向兼容性实测目录（Benchmarks）
+# 多模型实测与范式 PK 报告（Benchmarks）
 
-本目录用于存放同一版本 `ChipSpec-Auditor` 在同一组测试工程上，分别接入多家主流大模型厂商（如 Google Gemini、Anthropic Claude、OpenAI GPT、DeepSeek、Qwen 等）的完整可复现运行记录，包括：
+本目录记录了 **ChipSpec-Auditor** 从“早期 5 条硬编码规则原型（旧组 A）”演进到“零型号硬编码盲扫 + 确定性工具箱 + PDF 原文代码回填（新范式）”的全过程真实实测数据。所有实验均在真实原厂手册 PDF（`TLV75733PDBVR.pdf`、`LM393BIDR.pdf`、`STM32G070CBT6.pdf`）与无共享历史的独立会话中运行，包含 **5 个真实硬件故障**（含 3 个超越传统规则集的复杂故障）、**3 个防误报陷阱正常电路**与 **2 条手册未定义拒答红线**。
 
-- 模型厂商、精确模型名称与版本
-- 运行命令与测试样例版本
-- 确定性内核三态输出一致率
-- 模型在违例解释、歧义消解与手册规范抽取上的准确率与幻觉率矩阵
+## 核心实测对比矩阵
+
+| 评测组别 / 模型 | 独立轮次 | 真 Bug 检出 | 超 T3 复杂 Bug | 陷阱电路误报 | 拒答红线命中 | 单轮工具调用 | Flash 峰值纯业务上下文 | PDF 原文代码回填 | FAIL 集合 Jaccard 一致率 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 旧版硬编码原型（Group A） | 1 | 2/5 | 0/3 | 1/3（误伤并联去耦） | 0/2 | — | — | 无 | — |
+| 固定清单 — Gemini Flash | 3 | **5/5** | **3/3** | **0/3** | **2/2** | 14–45 次 | ~92k | 人工核验 | **1.000** |
+| 固定清单 — Codex (`gpt-6-sol`) | 3 | **5/5** | **3/3** | **0/3** | **2/2** | 35–41 次 | — | 人工核验 | **1.000**（跨厂商 6 轮 1.000） |
+| 无清单整板盲扫 Round 1（优化前） | 4 | 3/5 | 1/3 | 0/3 | 2/2 | 15 次 | 148k–280k | 41/41 (100%) | 0.8889 |
+| **无清单整板盲扫 Round 2 — Gemini Flash** | **3** | **5/5（全 3 轮）** | **3/3（全 3 轮）** | **0/3** | **2/2** | **12 次** | **44.3k–59.2k（均值 51.2k）** | **30/30（100%，0 伪造）** | **1.000** |
+| **无清单整板盲扫 Round 2 — Codex (`gpt-6-sol`)** | **1** | **4/5** | **2/3** | **0/3** | **2/2** | **12 次** | — | 7/8（抓出 `\uF020` 边界） | 跨厂商 4 轮均值 **0.900** |
+
+## 3 个关键工程发现（为什么低成本 Flash 能追平旗舰模型）
+
+1. **工具扛下确定性测量，小模型不再靠猜**：把焊盘测距、2-hop 外围子图、物理净空扫描和 PDF 原文回填下沉到确定性工具层后，低成本的 **Gemini Flash** 在无人工考题的整板盲扫中 3 轮全部拿到 **5/5 真 Bug、0/3 误报、Jaccard 1.000**，实测表现追平甚至反超单轮旗舰对照。
+2. **两项结构优化把调用压到 12 次、日志体积压降 45%**：
+   - 将单颗轮询改为 `inspect_ic_context` 多 IC 一次打包，并按 `pdf_id` 去重、只返回精简目录而非灌入整页全文，使纯业务上下文峰值从 `148k–280k` 骤降至 `51.2k`（含宿主固定系统提示为 `59.9k–74.9k`）。
+   - 为定性手册措辞（如 “as close as possible”）引入与手册严格分栏的工程基线（`5.0mm` / 并联储能 `10.0mm`）与稳压器浮空 `EN` 下游负载追踪，直接把真 Bug 盲扫检出率从 `3/5` 拉升至 `5/5`。
+3. **如实记录真实边界并已闭环修复**：Codex 跨厂商对照中曾因 STM32G070 PDF 第 66 页的字体私用区不可见字符 `\uF020`（`permanent \uf020 pull-up`）触发 1 条锚点回填失败；正式版已在 `src/chipspec_auditor/pdf_tools.py` 的 `sanitize_pdf_text()` 中清洗 `[\uE000-\uF8FF\u200B-\u200F\uFEFF]` 并纳入自动化回归单测。
+
+## 使用无头评测脚本复现任意模型
+
+仓库内置零第三方依赖的 OpenAI 兼容评测脚本 `src/chipspec_auditor/eval_runner.py`（与 MCP / CLI 强制共用同一份 `tool_registry.py`），可直接对任意模型厂商连跑 3 轮计算 Jaccard 一致率与三栏校验通过率：
+
+```bash
+export PYTHONPATH=src
+export OPENAI_API_KEY="your-key"
+
+python -m chipspec_auditor.eval_runner \
+  --base-url "https://api.openai.com/v1" \
+  --model "gpt-4o-mini" \
+  --project examples/case1_power_ldo_faults/before_faults.json \
+  --pdf-dir examples/sample_pdfs \
+  --runs 3 \
+  --out-dir /tmp/eval_out
+```
+
+原始汇总数据见 [pk_blind_audit_summary.json](./pk_blind_audit_summary.json)。

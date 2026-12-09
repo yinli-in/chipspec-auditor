@@ -1,0 +1,69 @@
+{
+  "board_name": "case3_mcu_nrst_keepout_before_faults",
+  "description": "Public reproducible test case 3 (BEFORE fix): STM32G070CBT6 with NRST filter cap C_NRST at 11.50mm (>5.0mm tool baseline), Trap T3 no external NRST pull-up (internal RPU), PA14-BOOT0 (NOT_IN_DATASHEET redline), and X1_XTAL_KEEPOUT intruded by SPI_CLK trace, via, and GND copper pour.",
+  "components": [
+    {
+      "designator": "U9",
+      "kind": "IC",
+      "lcsc_part": "C529338",
+      "manufacturer_part": "STM32G070CBT6",
+      "footprint": "LQFP-48",
+      "pdf_id": "SAMPLE_STM32G070",
+      "pads": {
+        "6": {"symbol_name": "VDD/VDDA", "net": "+3V3", "x_mil": 0.0, "y_mil": 0.0, "layer": 1},
+        "7": {"symbol_name": "VSS/VSSA", "net": "GND", "x_mil": 0.0, "y_mil": 40.0, "layer": 1},
+        "8": {"symbol_name": "PF0-OSC_IN", "net": "OSC_IN", "x_mil": 0.0, "y_mil": 120.0, "layer": 1},
+        "9": {"symbol_name": "PF1-OSC_OUT", "net": "OSC_OUT", "x_mil": 0.0, "y_mil": 160.0, "layer": 1},
+        "10": {"symbol_name": "NRST", "net": "NRST_NET", "x_mil": 0.0, "y_mil": 240.0, "layer": 1},
+        "36": {"symbol_name": "PA14-BOOT0", "net": "SWCLK", "x_mil": 300.0, "y_mil": 240.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "X1",
+      "kind": "XTAL",
+      "value": "8MHz",
+      "pads": {
+        "1": {"net": "OSC_IN", "x_mil": 130.0, "y_mil": 120.0, "layer": 1},
+        "2": {"net": "OSC_OUT", "x_mil": 170.0, "y_mil": 160.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C_VDD",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": -60.0, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": -60.0, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C_NRST",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "NRST_NET", "x_mil": 452.8, "y_mil": 240.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 452.8, "y_mil": 280.0, "layer": 1}
+      }
+    }
+  ],
+  "lines": [
+    {"id": "line_spi_clk", "net": "SPI_CLK", "layer": 1, "startX": 60.0, "startY": 140.0, "endX": 260.0, "endY": 140.0, "width": 6.0}
+  ],
+  "vias": [
+    {"id": "via_spi_clk", "net": "SPI_CLK", "centerX": 150.0, "centerY": 140.0, "viaDiameter": 20.0, "holeDiameter": 10.0}
+  ],
+  "pours": [
+    {"id": "pour_gnd_top", "net": "GND", "layer": 1, "x1_mil": 80.0, "y1_mil": 90.0, "x2_mil": 220.0, "y2_mil": 190.0}
+  ],
+  "keepout_zones": [
+    {
+      "zone_id": "X1_XTAL_KEEPOUT",
+      "layer": 1,
+      "x1_mil": 100.0,
+      "y1_mil": 100.0,
+      "x2_mil": 200.0,
+      "y2_mil": 180.0,
+      "description": "High-speed crystal keepout zone under/around X1"
+    }
+  ]
+}

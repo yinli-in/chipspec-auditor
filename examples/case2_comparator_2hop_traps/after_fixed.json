@@ -1,0 +1,106 @@
+{
+  "board_name": "case2_comparator_2hop_after_fixed",
+  "description": "Public reproducible test case 2 (AFTER fix): Added 10k pull-up resistor R_PU between U6 1OUT (CMP_TRIG) and +3V3.",
+  "components": [
+    {
+      "designator": "U6",
+      "kind": "IC",
+      "lcsc_part": "C2865059",
+      "manufacturer_part": "LM393BIDR",
+      "footprint": "SOIC-8",
+      "pdf_id": "SAMPLE_LM393",
+      "pads": {
+        "1": {"symbol_name": "1OUT", "net": "CMP_TRIG", "x_mil": 0.0, "y_mil": 0.0, "layer": 1},
+        "2": {"symbol_name": "1IN-", "net": "VREF_1V5", "x_mil": 0.0, "y_mil": 50.0, "layer": 1},
+        "3": {"symbol_name": "1IN+", "net": "SENSE_IN", "x_mil": 0.0, "y_mil": 100.0, "layer": 1},
+        "4": {"symbol_name": "GND", "net": "GND", "x_mil": 0.0, "y_mil": 150.0, "layer": 1},
+        "5": {"symbol_name": "2IN+", "net": "", "x_mil": 200.0, "y_mil": 150.0, "layer": 1},
+        "6": {"symbol_name": "2IN-", "net": "", "x_mil": 200.0, "y_mil": 100.0, "layer": 1},
+        "7": {"symbol_name": "2OUT", "net": "", "x_mil": 200.0, "y_mil": 50.0, "layer": 1},
+        "8": {"symbol_name": "VCC", "net": "+3V3", "x_mil": 200.0, "y_mil": 0.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "U7",
+      "kind": "IC",
+      "lcsc_part": "C2865059",
+      "manufacturer_part": "LM393BIDR",
+      "footprint": "SOIC-8",
+      "pdf_id": "SAMPLE_LM393",
+      "pads": {
+        "1": {"symbol_name": "1OUT", "net": "LED_SINK", "x_mil": 1000.0, "y_mil": 0.0, "layer": 1},
+        "4": {"symbol_name": "GND", "net": "GND", "x_mil": 1000.0, "y_mil": 150.0, "layer": 1},
+        "8": {"symbol_name": "VCC", "net": "+3V3", "x_mil": 1200.0, "y_mil": 0.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "U9",
+      "kind": "IC",
+      "lcsc_part": "C529338",
+      "manufacturer_part": "STM32G070CBT6",
+      "pdf_id": "SAMPLE_STM32G070",
+      "pads": {
+        "12": {"symbol_name": "PA2", "net": "CMP_TRIG", "x_mil": 500.0, "y_mil": 0.0, "layer": 1},
+        "6": {"symbol_name": "VDD/VDDA", "net": "+3V3", "x_mil": 500.0, "y_mil": 100.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "R_PU",
+      "kind": "RES",
+      "value": "10k",
+      "pads": {
+        "1": {"net": "CMP_TRIG", "x_mil": 100.0, "y_mil": -40.0, "layer": 1},
+        "2": {"net": "+3V3", "x_mil": 160.0, "y_mil": -40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "R_LED",
+      "kind": "RES",
+      "value": "1k",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 1050.0, "y_mil": -50.0, "layer": 1},
+        "2": {"net": "LED_ANODE", "x_mil": 1050.0, "y_mil": -100.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "LED1",
+      "kind": "LED",
+      "value": "Green",
+      "pads": {
+        "1": {"net": "LED_ANODE", "x_mil": 1050.0, "y_mil": -150.0, "layer": 1},
+        "2": {"net": "LED_SINK", "x_mil": 1000.0, "y_mil": -50.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C6",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 260.0, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 260.0, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C7",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 1260.0, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 1260.0, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C9",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 550.0, "y_mil": 100.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 550.0, "y_mil": 140.0, "layer": 1}
+      }
+    }
+  ],
+  "lines": [],
+  "vias": [],
+  "pours": [],
+  "keepout_zones": []
+}

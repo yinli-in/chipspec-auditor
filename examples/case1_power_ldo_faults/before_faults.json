@@ -1,0 +1,73 @@
+{
+  "board_name": "case1_power_ldo_before_faults",
+  "description": "Public reproducible test case 1 (BEFORE fix): TLV75733PDBVR LDO with floating EN starving downstream MCU U9, COUT C2 at 8.20mm (>5.0mm tool baseline), and Trap T2 valid parallel CIN decoupling (100nF @ 1.50mm + 1uF @ 4.60mm).",
+  "components": [
+    {
+      "designator": "U1",
+      "kind": "IC",
+      "lcsc_part": "C485517",
+      "manufacturer_part": "TLV75733PDBVR",
+      "footprint": "SOT-23-5",
+      "pdf_id": "SAMPLE_TLV75733",
+      "pads": {
+        "1": {"symbol_name": "IN", "net": "+5V", "x_mil": 0.0, "y_mil": 0.0, "layer": 1},
+        "2": {"symbol_name": "GND", "net": "GND", "x_mil": 0.0, "y_mil": 37.4, "layer": 1},
+        "3": {"symbol_name": "EN", "net": "", "x_mil": 0.0, "y_mil": 74.8, "layer": 1},
+        "4": {"symbol_name": "NC", "net": "", "x_mil": 106.3, "y_mil": 74.8, "layer": 1},
+        "5": {"symbol_name": "OUT", "net": "+3V3", "x_mil": 106.3, "y_mil": 0.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "U9",
+      "kind": "IC",
+      "lcsc_part": "C529338",
+      "manufacturer_part": "STM32G070CBT6",
+      "footprint": "LQFP-48",
+      "pdf_id": "SAMPLE_STM32G070",
+      "pads": {
+        "6": {"symbol_name": "VDD/VDDA", "net": "+3V3", "x_mil": 1500.0, "y_mil": 0.0, "layer": 1},
+        "7": {"symbol_name": "VSS/VSSA", "net": "GND", "x_mil": 1500.0, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C1_HF",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+5V", "x_mil": -59.1, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": -59.1, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C1_BULK",
+      "kind": "CAP",
+      "value": "1uF",
+      "pads": {
+        "1": {"net": "+5V", "x_mil": -181.1, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": -181.1, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C2",
+      "kind": "CAP",
+      "value": "1uF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 429.1, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 429.1, "y_mil": 40.0, "layer": 1}
+      }
+    },
+    {
+      "designator": "C9",
+      "kind": "CAP",
+      "value": "100nF",
+      "pads": {
+        "1": {"net": "+3V3", "x_mil": 1560.0, "y_mil": 0.0, "layer": 1},
+        "2": {"net": "GND", "x_mil": 1560.0, "y_mil": 40.0, "layer": 1}
+      }
+    }
+  ],
+  "lines": [],
+  "vias": [],
+  "pours": [],
+  "keepout_zones": []
+}

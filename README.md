@@ -1,60 +1,115 @@
 # ChipSpec-Auditor
 
-> 基于芯片原厂手册规范（`ChipSpec`）的嘉立创EDA 原理图与 PCB 布局联合体检 AI Agent Skill  
+> 基于原厂芯片手册证据链与确定性几何/拓扑工具箱的嘉立创EDA 原理图与 PCB 布局联合体检工具（MCP Server + CLI + AI Agent Skill）  
 > 参赛话题：`#嘉立创EDA AI生态热身赛`
 
 ## 项目简介
 
-常规 EDA 的 ERC / DRC 只能检查“线有没有连、间距够不够”，无法逐颗芯片核验原厂芯片手册（Datasheet）中的电路约束与 PCB **Layout Guidelines**（如 LDO/DCDC 输入输出及自举电容离芯片焊盘过远、反馈分压电阻算错输出电压、USB-UART 的 `V3`/`VCC` 退耦违例、无线模组天线净空区违例等）。
+常规 EDA 的 ERC / DRC 只会查“线通不通、间距够不够”，但真正导致板子起不来、电源发烫、比较器没高电平或晶振停振的，往往是违背了**芯片原厂手册（Datasheet）里的外围约束与 PCB 布局指南**：比如稳压器 `EN` 脚悬空导致下游断电、开漏输出直连 MCU 忘了加上拉、去耦/复位电容离芯片焊盘过远、高速走线或铺铜闯入晶振净空区。
 
-**ChipSpec-Auditor** 是一款面向嘉立创EDA专业版（`lceda-pro` CLI 与 `.eprj3` 工程）的开源 **Agent Skill + 本地确定性审计引擎**，与嘉立创自带 **CBB 复用模块** 互补（CBB 管复用，本项目管按原厂手册验货），且**不限制板框形状、层数或整板器件数量**：
+**ChipSpec-Auditor** 是一套面向嘉立创EDA专业版（`lceda-pro` CLI 与 `.eprj3` 工程）的开源 **确定性测量工具箱 + 原厂手册证据链审查 Skill / MCP Server**，与嘉立创自带 **CBB 复用模块**天然互补（CBB 管复用，本项目管按手册验货），且**不限制板框形状、层数或整板器件数量**：
 
-- **零猜测识别**：优先通过立创 C 编号（`Supplier Part`）和制造商料号识别 IC，按「封装 + 焊盘号」定义引脚，顺着焊盘级网表拓扑匹配外围器件，绝不靠位号或网名瞎猜。
-- **双路数据融合**：离线解析 `.eprj3` / `.epcb2` 提取器件料号、阻容值与自带 Datasheet 链接；在线调用 `lceda-pro` CLI 读取已应用旋转的精确焊盘绝对坐标、网络与 DRC，并直接高亮跳转定位违规点。
-- **严格三态输出**：每条检查输出 `PASS` / `FAIL` / `UNKNOWN` 及原厂手册出处；信息缺失或拓扑多义时如实报 `UNKNOWN`，由大模型结合上下文给出中文整改建议与复核指引。
+- **零型号硬编码的整板盲扫**：直接解析真实 `.eprj3`（自动合并 `*.esch2` 原理图符号引脚名与 `.epcb2` PCB 物理走线/过孔/铺铜/净空区），按通用电气角色自动发现整板待查任务，不依赖提前手写“芯片规则库”。
+- **把测量和引文全部交给确定性代码**：焊盘精确测距、2-hop 外围电路追踪、物理净空侵入扫描、原厂 PDF 检索/批量翻页（自动清洗 `\uE000-\uF8FF` 不可见字体字符）全由本地工具完成；最终报告里的手册原文由代码按页码锚点从真实 PDF 逐字回填，并强制校验**原厂手册要求 / 工具工程基线 / 工具实测数据**三栏分立，杜绝幻觉与瞎编。
+- **防误报与拒答红线**：内置并联去耦保护（高频小电容 `<=100nF` 在 `5.0mm` 内 + 储能电容在 `10.0mm` 内不误报）与 2-hop 灌电流 LED 拓扑识别；手册未明确规定的项强制输出 `NOT_IN_DATASHEET`。
+- **双形态零漂移交付**：内置零外部框架依赖的 **JSON-RPC 2.0 MCP Server（stdio）** 与 **CLI**，与无头多模型评测脚本 `eval_runner.py` 强制共用同一份 `tool_registry.py` 定义与 JSON Schema；支持在线调用 `lceda-pro` 在画布中直接高亮违规网络、跳转视野，并在改板后输出毫米级 `diff_audit_snapshots` 复检对比。
+
+## 实测亮点（低成本小模型追平旗舰模型）
+
+在包含 4 颗真实芯片（TLV75733PDBVR、双 LM393BIDR、STM32G070CBT6）、5 个真实故障、3 个防误报陷阱电路和 2 条拒答红线的**无人工清单整板盲扫**评测中（详见 [benchmarks/README.md](./benchmarks/README.md)）：
+
+| 方案 / 模型 | 真 Bug 检出 | 陷阱电路误报 | 单轮工具调用 | PDF 原文代码回填 | 3 轮 FAIL 一致率 (Jaccard) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 早期 5 条硬编码规则原型 | 2/5 | 1/3（误伤并联去耦） | — | 无 | — |
+| **新范式盲扫 — Gemini Flash（3 轮独立）** | **5/5（全 3 轮）** | **0/3** | **12 次** | **30/30（100%）** | **1.000** |
+| **新范式盲扫 — Codex `gpt-6-sol`（跨厂商对照）** | **4/5** | **0/3** | **12 次** | 7/8（顺手抓出 `\uF020` 边界已修） | 跨厂商 4 轮均值 **0.900** |
 
 ## 环境要求
 
-- **Python 3.10+**（核心引擎零第三方依赖，仅使用 Python 标准库）
-- **嘉立创EDA专业版桌面客户端 v4.1.118+**（已在 `v4.1.126` 实测通过；离线模式可仅解析本地 `.eprj3` 文件）
-- 任意支持 `SKILL.md` 的 AI Agent 宿主（Antigravity、Claude Code、Codex、嘉立创 Agent 等）
+- **Python 3.10+** 与 **PyMuPDF**（`pip install pymupdf`，已在 `pyproject.toml` 声明；MCP Server 与无头 HTTP 评测器均使用 Python 标准库，零额外框架依赖）
+- **嘉立创EDA专业版桌面客户端 v4.1.118+**（已在 `v4.1.126` 实测通过；离线模式无需打开客户端即可解析 `.eprj3` 与 `.json` 快照）
+- 任意支持 MCP 或 `SKILL.md` 的 AI Agent 宿主（Antigravity、Codex CLI、Claude Code、嘉立创 Agent 等，**无需额外购买 API Key**）
 
-## 快速开始
+## 快速开始（30 秒离线复现公开样例）
 
 ```bash
-# 1. 校验内置 ChipSpec 规范包
-python -m chipspec_auditor validate-specs
+# 安装依赖（或本地可编辑安装）
+pip install -e .
 
-# 2. 探测本机嘉立创EDA CLI 状态
-python -m chipspec_auditor detect
+# 1. 对公开样例 1 执行零硬编码整板盲扫
+python -m chipspec_auditor discover --project examples/case1_power_ldo_faults/before_faults.json
 
-# 3. 对本地 .eprj3 工程执行体检（默认优先离线+在线融合，加 --offline 仅离线解析）
-python -m chipspec_auditor audit --project "C:/path/to/MyBoard/MyBoard.eprj3"
+# 2. 单次打包查证多颗 IC（含并联去耦保护、浮空 EN 下游负载追踪与去重 PDF 目录）
+python -m chipspec_auditor inspect-ic --project examples/case1_power_ldo_faults/before_faults.json --designators U1,U9 --pdf-dir examples/sample_pdfs
 
-# 4. 在线联调并在嘉立创EDA窗口高亮首个违规网络与定位坐标
-python -m chipspec_auditor audit --project "C:/path/to/MyBoard/MyBoard.eprj3" --highlight
+# 3. 校验三栏报告结构并从离线 PDF 逐字回填原文
+python -m chipspec_auditor hydrate --draft examples/case1_power_ldo_faults/sample_draft_report.json --pdf-dir examples/sample_pdfs
 
-# 5. 运行自动化单元测试
-python -m unittest discover -s tests -v
+# 4. 改板后毫米级复检对比（精确输出 delta_mm 与问题清零状态）
+python -m chipspec_auditor diff-snapshots --before examples/case1_power_ldo_faults/before_faults.json --after examples/case1_power_ldo_faults/after_fixed.json
+
+# 5. 对真实 .eprj3 工程在嘉立创EDA画布高亮并跳转定位
+python -m chipspec_auditor highlight --project "C:/path/to/MyBoard/MyBoard.eprj3" --net "+3V3" --x-mil 422.8 --y-mil 0.0
+
+# 6. 运行全量自动化单元测试（含 MCP stdio 进程间端到端测试）
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-> 注：在仓库根目录运行前，如未安装包可先设置 `PYTHONPATH=src`（或执行 `pip install -e . --no-build-isolation`）。
+更多公开样例（电源 LDO、双比较器 2-hop 陷阱、MCU 复位与晶振物理净空区）见 [examples/README.md](./examples/README.md)。
+
+## 多宿主 MCP 极简接入配置
+
+仓库自带标准 stdio MCP Server（`python -m chipspec_auditor mcp-serve`，同时兼容换行 NDJSON 与 `Content-Length` 两种帧协议），配合根目录 [SKILL.md](./SKILL.md) 即可直接接入主流宿主：
+
+- **Antigravity / Claude Desktop（`mcp_config.json`）**：
+  ```json
+  {
+    "mcpServers": {
+      "chipspec-auditor": {
+        "command": "python",
+        "args": ["-m", "chipspec_auditor", "mcp-serve"],
+        "env": { "PYTHONPATH": "/path/to/chipspec-auditor/src" }
+      }
+    }
+  }
+  ```
+- **OpenAI Codex CLI（`~/.codex/config.toml`）**：
+  ```toml
+  [mcp_servers.chipspec-auditor]
+  command = "python"
+  args = ["-m", "chipspec_auditor", "mcp-serve"]
+  env = { PYTHONPATH = "/path/to/chipspec-auditor/src" }
+  ```
+- **Claude Code**：
+  ```bash
+  claude mcp add chipspec-auditor -e PYTHONPATH=/path/to/chipspec-auditor/src -- python -m chipspec_auditor mcp-serve
+  ```
 
 ## 目标验收表
 
-详见 [ACCEPTANCE.md](./ACCEPTANCE.md)（持续随开发里程碑更新实测证据与完成度）。
+详见 [ACCEPTANCE.md](./ACCEPTANCE.md)。
 
 ## 目录结构
 
 ```text
 chipspec-auditor/
-├── SKILL.md                  # AI Agent 技能说明书
-├── ACCEPTANCE.md             # 带权重的立项目标验收表
-├── schemas/                  # ChipSpec JSON Schema 定义
-├── chipspecs/                # 经人工校审、带手册出处的芯片规范包
-├── src/chipspec_auditor/     # 离线 .eprj3 解析、CLI 桥接与三态体检引擎
-├── tests/                    # 正常/埋坑/异常场景自动化测试
-└── benchmarks/               # 多模型横向实测矩阵与运行日志
+├── SKILL.md                  # 标准化 AI Agent 审查技能说明书（含多宿主接入指南）
+├── ACCEPTANCE.md             # 带权重的立项目标验收表与验证命令
+├── src/chipspec_auditor/
+│   ├── eprj3_parser.py       # 离线 .eprj3 解析（合并 *.esch2 符号引脚名 + .epcb2 走线/过孔/铺铜/净空）
+│   ├── discovery.py          # 零型号硬编码整板盲扫、多 IC 打包上下文、毫米级 diff_audit_snapshots
+│   ├── keepout.py            # PCB 物理层净空区扫描与报告级 diff_audit_reports
+│   ├── pdf_tools.py          # 原厂 PDF 下载缓存、PUA 清洗、去重目录、全文搜索、多页读取与逐字提取
+│   ├── report_hydrator.py    # 强制三栏结构 + 状态枚举 + 防虚假归因校验 + PDF 原文代码回填器
+│   ├── cli_bridge.py         # 嘉立创EDA专业版 lceda-pro CLI 在线融合与画布高亮跳转
+│   ├── tool_registry.py      # MCP / CLI / 无头评测器共享的唯一工具定义与 JSON Schema 注册表
+│   ├── mcp_server.py         # 零第三方框架依赖的 JSON-RPC 2.0 MCP stdio 服务
+│   ├── cli.py                # 统一命令行入口
+│   └── eval_runner.py        # 零依赖 OpenAI 兼容无头多模型评测脚本
+├── examples/                 # 3 组公开可复现前后对比样例 + 离线测试 PDF
+├── benchmarks/               # 多模型与范式 PK 实测汇总数据及报告
+├── chipspecs/ & schemas/     # 兼容保留的内置快速预检规范包
+└── tests/                    # 全量确定性单元测试与 MCP 端到端测试
 ```
 
 ## 开源协议
