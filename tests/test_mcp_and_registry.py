@@ -1,0 +1,285 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import pymupdf
+
+from chipspec_auditor import cli
+from chipspec_auditor.mcp_server import handle_jsonrpc_message, serve_stdio
+from chipspec_auditor.tool_registry import TOOL_SPECS, dispatch_tool, list_mcp_tools, list_openai_tools
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_sample_board(path: Path, *, fixed: bool = False) -> None:
+    """Write a compact portable board JSON snapshot with before/after faults for end-to-end diff testing."""
+    c_out_x = 170.0 if fixed else 422.8  # fixed: 1.78mm <= 5mm; faulty: 8.20mm > 5mm
+    en_net = "+5V" if fixed else ""
+    u6_extra = (
+        [
+            {
+                "designator": "R_PU",
+                "kind": "RES",
+                "value": "10k",
+                "pads": {
+                    "1": {"net": "CMP_OUT", "x_mil": 1240.0, "y_mil": 100.0, "layer": 1},
+                    "2": {"net": "+3V3", "x_mil": 1280.0, "y_mil": 100.0, "layer": 1},
+                },
+            }
+        ]
+        if fixed
+        else []
+    )
+    lines = (
+        []
+        if fixed
+        else [{"id": "t_spi", "net": "SPI_CLK", "layer": 1, "startX": 80.0, "startY": 150.0, "endX": 220.0, "endY": 150.0, "width": 6.0}]
+    )
+    vias = [] if fixed else [{"id": "v_spi", "net": "SPI_CLK", "centerX": 150.0, "centerY": 150.0, "viaDiameter": 20.0}]
+    board = {
+        "board_name": "fixed_board" if fixed else "faulty_board",
+        "components": [
+            {
+                "designator": "U1",
+                "kind": "IC",
+                "lcsc_part": "C485517",
+                "manufacturer_part": "TLV75733PDBVR",
+                "pdf_id": "SAMPLE_LDO",
+                "pads": {
+                    "1": {"symbol_name": "IN", "net": "+5V", "x_mil": 0.0, "y_mil": 0.0, "layer": 1},
+                    "2": {"symbol_name": "GND", "net": "GND", "x_mil": 0.0, "y_mil": 40.0, "layer": 1},
+                    "3": {"symbol_name": "EN", "net": en_net, "x_mil": 0.0, "y_mil": 80.0, "layer": 1},
+                    "5": {"symbol_name": "OUT", "net": "+3V3", "x_mil": 100.0, "y_mil": 0.0, "layer": 1},
+                },
+            },
+            {
+                "designator": "U6",
+                "kind": "IC",
+                "manufacturer_part": "LM393BIDR",
+                "pdf_id": "SAMPLE_CMP",
+                "pads": {
+                    "1": {"symbol_name": "1OUT", "net": "CMP_OUT", "x_mil": 1200.0, "y_mil": 100.0, "layer": 1},
+                    "8": {"symbol_name": "VCC", "net": "+3V3", "x_mil": 1200.0, "y_mil": 0.0, "layer": 1},
+                },
+            },
+            {
+                "designator": "C1",
+                "kind": "CAP",
+                "value": "1uF",
+                "pads": {
+                    "1": {"net": "+5V", "x_mil": 50.0, "y_mil": 0.0, "layer": 1},
+                    "2": {"net": "GND", "x_mil": 50.0, "y_mil": 40.0, "layer": 1},
+                },
+            },
+            {
+                "designator": "C2",
+                "kind": "CAP",
+                "value": "1uF",
+                "pads": {
+                    "1": {"net": "+3V3", "x_mil": c_out_x, "y_mil": 0.0, "layer": 1},
+                    "2": {"net": "GND", "x_mil": c_out_x, "y_mil": 40.0, "layer": 1},
+                },
+            },
+            {
+                "designator": "C3",
+                "kind": "CAP",
+                "value": "100nF",
+                "pads": {
+                    "1": {"net": "+3V3", "x_mil": 1220.0, "y_mil": 0.0, "layer": 1},
+                    "2": {"net": "GND", "x_mil": 1220.0, "y_mil": 40.0, "layer": 1},
+                },
+            },
+            *u6_extra,
+        ],
+        "lines": lines,
+        "vias": vias,
+        "pours": [],
+        "keepout_zones": [
+            {
+                "zone_id": "X1_XTAL_KEEPOUT",
+                "layer": 1,
+                "x1_mil": 100.0,
+                "y1_mil": 100.0,
+                "x2_mil": 200.0,
+                "y2_mil": 200.0,
+                "description": "Crystal keepout",
+            }
+        ],
+    }
+    path.write_text(json.dumps(board, indent=2), encoding="utf-8")
+
+
+def _write_sample_pdf(pdf_path: Path) -> None:
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        p.insert_text(
+            (72, 72),
+            "Layout Guidelines\n"
+            "Place output capacitors as close as possible to the OUT and GND pins.\n"
+            "Leaving EN floating disables the regulator via internal pulldown.",
+        )
+        doc.set_toc([[1, "Layout Guidelines", 1]])
+        doc.save(pdf_path)
+
+
+class TestMcpAndUnifiedRegistry(unittest.TestCase):
+    def test_single_source_of_truth_schemas_match_across_mcp_and_openai(self) -> None:
+        mcp_tools = list_mcp_tools()
+        openai_tools = list_openai_tools()
+        self.assertEqual(len(mcp_tools), len(TOOL_SPECS))
+        self.assertEqual(len(openai_tools), len(TOOL_SPECS))
+        self.assertEqual(
+            [t["name"] for t in mcp_tools],
+            [t["function"]["name"] for t in openai_tools],
+        )
+        for mt, ot in zip(mcp_tools, openai_tools):
+            self.assertEqual(mt["inputSchema"], ot["function"]["parameters"])
+            self.assertEqual(mt["description"], ot["function"]["description"])
+
+    def test_dispatch_tool_validates_required_arguments(self) -> None:
+        res_unknown = dispatch_tool("no_such_tool", {})
+        self.assertFalse(res_unknown["ok"])
+        res_missing = dispatch_tool("inspect_ic_context", {"project": "x.json"})
+        self.assertFalse(res_missing["ok"])
+        self.assertIn("designators", res_missing["error"])
+
+    def test_mcp_stdio_subprocess_ndjson_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            before_p = td_path / "before.json"
+            after_p = td_path / "after.json"
+            _write_sample_board(before_p, fixed=False)
+            _write_sample_board(after_p, fixed=True)
+            _write_sample_pdf(td_path / "SAMPLE_LDO.pdf")
+
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "discover_board", "arguments": {"project": str(before_p)}}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "inspect_ic_context",
+                        "arguments": {"project": str(before_p), "designators": ["U1", "U6"], "pdf_dir": str(td_path)},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "diff_audit_snapshots",
+                        "arguments": {"before_project": str(before_p), "after_project": str(after_p)},
+                    },
+                },
+            ]
+            stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT / "src")
+            proc = subprocess.run(
+                [sys.executable, "-m", "chipspec_auditor", "mcp-serve"],
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            # 5 responses (notifications/initialized produces no response!)
+            self.assertEqual(len(lines), 5)
+            resps = [json.loads(ln) for ln in lines]
+
+            # 1. initialize
+            self.assertEqual(resps[0]["id"], 1)
+            self.assertEqual(resps[0]["result"]["serverInfo"]["name"], "chipspec-auditor")
+
+            # 2. tools/list matches single source of truth
+            tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
+            self.assertEqual(len(tool_names), len(TOOL_SPECS))
+            self.assertIn("highlight_and_focus_finding", tool_names)
+            self.assertIn("diff_audit_snapshots", tool_names)
+
+            # 3. discover_board
+            disc = json.loads(resps[2]["result"]["content"][0]["text"])
+            self.assertEqual(len(disc["ics"]), 2)
+            self.assertEqual(len(disc["keepout_audits"][0]["intruding_lines"]), 1)
+
+            # 4. inspect_ic_context
+            ctx = json.loads(resps[3]["result"]["content"][0]["text"])
+            self.assertIn("SAMPLE_LDO", ctx["deduplicated_pdf_toc_index"])
+
+            # 5. diff_audit_snapshots millimeter-level verification
+            diff = json.loads(resps[4]["result"]["content"][0]["text"])
+            self.assertTrue(diff["all_baseline_issues_cleared"])
+            self.assertEqual(diff["remaining_issue_count"], 0)
+            self.assertGreaterEqual(diff["resolved_count"], 3)  # COUT distance + floating EN + keepout
+            cout_delta = next(d for d in diff["distance_deltas_mm"] if d["task_id"] == "U1_PIN5_OUT_DECOUPLING")
+            self.assertEqual(cout_delta["before_flag"], "EXCEEDS_BASELINE")
+            self.assertEqual(cout_delta["after_flag"], "WITHIN_BASELINE")
+            self.assertLess(cout_delta["delta_mm"], -5.0)
+            self.assertEqual(diff["topology_changes"][0]["added"], ["R_PU"])
+
+    def test_mcp_content_length_framing_supported(self) -> None:
+        req = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode("utf-8")
+        framed = f"Content-Length: {len(req)}\r\n\r\n".encode("ascii") + req
+        out_buf = io.BytesIO()
+        rc = serve_stdio(io.BytesIO(framed), out_buf)
+        self.assertEqual(rc, 0)
+        raw_out = out_buf.getvalue().decode("utf-8")
+        self.assertTrue(raw_out.startswith("Content-Length:"))
+        _, body = raw_out.split("\r\n\r\n", 1)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {"jsonrpc": "2.0", "id": 7, "result": {}})
+
+    def test_cli_subcommands_use_shared_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            before_p = td_path / "before.json"
+            after_p = td_path / "after.json"
+            _write_sample_board(before_p, fixed=False)
+            _write_sample_board(after_p, fixed=True)
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli.main(["list-tools"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(json.loads(buf.getvalue())["tools"]), len(TOOL_SPECS))
+
+            buf2 = io.StringIO()
+            with patch("sys.stdout", buf2):
+                rc2 = cli.main(["diff-snapshots", "--before", str(before_p), "--after", str(after_p)])
+            self.assertEqual(rc2, 0)
+            diff_out = json.loads(buf2.getvalue())
+            self.assertTrue(diff_out["all_baseline_issues_cleared"])
+
+    def test_highlight_tool_graceful_fallback_when_cli_missing(self) -> None:
+        with patch("chipspec_auditor.cli_bridge.detect_cli_executable", return_value={"ok": False, "error": "CLI_NOT_INSTALLED"}):
+            resp = handle_jsonrpc_message({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "highlight_and_focus_finding",
+                    "arguments": {"project": "C:/nonexistent/board.eprj3", "highlight_net": "+3V3", "focus_mil": [100, 200]},
+                },
+            })
+            self.assertIsNotNone(resp)
+            self.assertTrue(resp["result"]["isError"])
+            payload = json.loads(resp["result"]["content"][0]["text"])
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "CLI_NOT_INSTALLED")
+
+
+if __name__ == "__main__":
+    unittest.main()

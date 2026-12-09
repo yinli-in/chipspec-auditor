@@ -227,3 +227,105 @@ return { ok: true, components: compOut, highlighted, navigated, drcCount };
     finally:
         if created_session and not keep_session_open:
             _run_cli(exe, ["session", "close", "--session", sid, "--destroy"], timeout=15)
+
+
+def highlight_and_focus_finding(
+    project_path: str | Path,
+    highlight_net: str | None = None,
+    focus_mil: tuple[float, float] | list[float] | None = None,
+    clear_previous: bool = True,
+    keep_session_open: bool = True,
+) -> dict[str, Any]:
+    """
+    Highlight a suspect/failing net and pan the live JLCEDA Pro / EasyEDA Pro canvas directly
+    to the finding's (x_mil, y_mil) coordinates so the engineer can inspect and fix it immediately.
+    """
+    if not highlight_net and not focus_mil:
+        return {"ok": False, "error": "Provide at least one of highlight_net or focus_mil."}
+
+    det = detect_cli_executable()
+    if not det.get("ok"):
+        return {"ok": False, "cli_used": False, "error": det.get("error")}
+
+    exe = det["executable"]
+    proj_str = str(Path(project_path).resolve()).replace("\\", "/")
+
+    sessions_resp = _run_cli(exe, ["session", "list"], timeout=15)
+    sid = None
+    created_session = False
+    if sessions_resp.get("ok") and isinstance(sessions_resp.get("value"), list):
+        for s in sessions_resp["value"]:
+            sp = (s.get("path") or "").replace("\\", "/").lower()
+            if sp and sp == proj_str.lower() and s.get("status") == "alive":
+                sid = s["sessionId"]
+                break
+
+    if not sid:
+        open_resp = _run_cli(exe, ["open", "--path", proj_str], timeout=30)
+        if not open_resp.get("ok"):
+            return {
+                "ok": False,
+                "cli_used": False,
+                "error": open_resp.get("error", {}).get("message", str(open_resp)),
+            }
+        sid = open_resp["value"]["sessionId"]
+        created_session = True
+
+    try:
+        ready = False
+        for _ in range(15):
+            st = _run_cli(exe, ["invoke", "--session", sid, "--code", "return await eda.dmt_Project.getReadyState();"], timeout=15)
+            if st.get("ok") and st.get("value") == "ready":
+                ready = True
+                break
+            time.sleep(1.0)
+        if not ready:
+            return {"ok": False, "cli_used": False, "error": "PROJECT_NOT_READY"}
+
+        js_code = r"""
+const args = __CLI__.args || {};
+const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+if (!Array.isArray(pcbs) || pcbs.length === 0) {
+  return { ok: false, error: 'NO_PCB_DOCUMENT' };
+}
+const pcbUuid = pcbs[0].uuid;
+await eda.dmt_EditorControl.openDocument(pcbUuid);
+await eda.dmt_EditorControl.waitForDocumentReady(pcbUuid, 15000);
+
+let cleared = false;
+if (args.clear_previous && eda.pcb_Net && typeof eda.pcb_Net.unhighlightAllNets === 'function') {
+  try { cleared = Boolean(await eda.pcb_Net.unhighlightAllNets()); } catch {}
+}
+let highlighted = false;
+if (args.highlight_net) {
+  try { highlighted = Boolean(await eda.pcb_Net.highlightNet(args.highlight_net)); } catch {}
+}
+let navigated = false;
+if (Array.isArray(args.focus_mil) && args.focus_mil.length === 2) {
+  try { navigated = Boolean(await eda.pcb_Document.navigateToCoordinates(args.focus_mil[0], args.focus_mil[1])); } catch {}
+}
+return { ok: true, pcbUuid, cleared, highlighted, navigated };
+"""
+        inv_args = json.dumps({
+            "highlight_net": highlight_net,
+            "focus_mil": list(focus_mil) if focus_mil is not None else None,
+            "clear_previous": bool(clear_previous),
+        })
+        inv = _run_cli(exe, ["invoke", "--session", sid, "--code", js_code, "--args", inv_args], timeout=45)
+        if not inv.get("ok") or not isinstance(inv.get("value"), dict) or not inv["value"].get("ok"):
+            return {"ok": False, "cli_used": True, "error": str(inv)}
+        val = inv["value"]
+        return {
+            "ok": True,
+            "cli_used": True,
+            "session_id": sid,
+            "pcb_uuid": val.get("pcbUuid"),
+            "cleared_previous": val.get("cleared", False),
+            "highlighted": val.get("highlighted", False),
+            "navigated": val.get("navigated", False),
+            "highlight_net": highlight_net,
+            "focus_mil": list(focus_mil) if focus_mil is not None else None,
+        }
+    finally:
+        if created_session and not keep_session_open:
+            _run_cli(exe, ["session", "close", "--session", sid, "--destroy"], timeout=15)

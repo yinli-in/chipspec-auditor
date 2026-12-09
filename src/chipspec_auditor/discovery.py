@@ -357,3 +357,156 @@ def inspect_ic_context(
             "discovered_tasks": discover_ic_tasks(snapshot, ic, b),
         })
     return {"ics": ics_out, "deduplicated_pdf_toc_index": pdf_indices}
+
+
+def diff_audit_snapshots(
+    before_snapshot: ProjectSnapshot,
+    after_snapshot: ProjectSnapshot,
+    baselines: EngineeringBaselines | None = None,
+) -> dict[str, Any]:
+    """
+    Millimeter-level deterministic before/after verification diff directly between two board snapshots
+    (.eprj3 or .json): compares cap distances (delta_mm), layout baseline flags, floating EN rails,
+    signal output 2-hop topologies, and physical keepout intrusion counts.
+    """
+    b = baselines or EngineeringBaselines()
+
+    def _collect_tasks(snap: ProjectSnapshot) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for comp in snap.components:
+            if comp.kind != "IC":
+                continue
+            for t in discover_ic_tasks(snap, comp, b):
+                out[t["task_id"]] = t
+        return out
+
+    b_tasks = _collect_tasks(before_snapshot)
+    a_tasks = _collect_tasks(after_snapshot)
+    all_tids = sorted(set(b_tasks.keys()) | set(a_tasks.keys()))
+
+    distance_deltas_mm: list[dict[str, Any]] = []
+    resolved_flags: list[dict[str, Any]] = []
+    regressed_flags: list[dict[str, Any]] = []
+    remaining_flags: list[dict[str, Any]] = []
+    en_pin_changes: list[dict[str, Any]] = []
+    topology_changes: list[dict[str, Any]] = []
+
+    bad_flags = {"EXCEEDS_BASELINE", "MISSING_CAP"}
+
+    for tid in all_tids:
+        bt = b_tasks.get(tid)
+        at = a_tasks.get(tid)
+
+        # 1. Millimeter-level distance & layout baseline comparison
+        b_bl = (bt or {}).get("layout_baseline") or {}
+        a_bl = (at or {}).get("layout_baseline") or {}
+        b_flag = b_bl.get("deterministic_layout_flag")
+        a_flag = a_bl.get("deterministic_layout_flag")
+
+        b_caps = (bt or {}).get("caps_to_gnd") or []
+        a_caps = (at or {}).get("caps_to_gnd") or []
+        b_mm = b_caps[0]["distance_mm"] if b_caps and b_caps[0].get("distance_mm") is not None else None
+        a_mm = a_caps[0]["distance_mm"] if a_caps and a_caps[0].get("distance_mm") is not None else None
+
+        if b_flag is not None or a_flag is not None or b_mm != a_mm:
+            delta_mm = round(a_mm - b_mm, 2) if (b_mm is not None and a_mm is not None) else None
+            row = {
+                "task_id": tid,
+                "before_nearest_mm": b_mm,
+                "after_nearest_mm": a_mm,
+                "delta_mm": delta_mm,
+                "before_flag": b_flag,
+                "after_flag": a_flag,
+            }
+            if delta_mm is not None and abs(delta_mm) > 0.0 or b_flag != a_flag:
+                distance_deltas_mm.append(row)
+            if b_flag in bad_flags and a_flag == "WITHIN_BASELINE":
+                resolved_flags.append(row)
+            elif b_flag not in bad_flags and a_flag in bad_flags:
+                regressed_flags.append(row)
+            elif a_flag in bad_flags:
+                remaining_flags.append(row)
+
+        # 2. Floating EN pin with downstream power load changes
+        if (bt and bt.get("category") == "control_reset_boot") or (at and at.get("category") == "control_reset_boot"):
+            b_net = (bt or {}).get("net", "")
+            a_net = (at or {}).get("net", "")
+            b_warn = bool((bt or {}).get("downstream_power_loads"))
+            a_warn = bool((at or {}).get("downstream_power_loads"))
+            if b_net != a_net or b_warn != a_warn:
+                change = {
+                    "task_id": tid,
+                    "before_net": b_net,
+                    "after_net": a_net,
+                    "before_floating_regulator_warning": b_warn,
+                    "after_floating_regulator_warning": a_warn,
+                }
+                en_pin_changes.append(change)
+                if b_warn and not a_warn:
+                    resolved_flags.append({"task_id": tid, "before_flag": "FLOATING_EN_STARVES_LOADS", "after_flag": f"TIED_TO_{a_net}"})
+                elif not b_warn and a_warn:
+                    regressed_flags.append({"task_id": tid, "before_flag": f"TIED_TO_{b_net}", "after_flag": "FLOATING_EN_STARVES_LOADS"})
+            elif a_warn:
+                remaining_flags.append({"task_id": tid, "before_flag": "FLOATING_EN_STARVES_LOADS", "after_flag": "FLOATING_EN_STARVES_LOADS"})
+
+        # 3. Signal output 1-hop / 2-hop topology changes (e.g., adding a pull-up resistor)
+        if (bt and bt.get("category") == "signal_output_topology") or (at and at.get("category") == "signal_output_topology"):
+            b_h1 = sorted(x["designator"] for x in ((bt or {}).get("net_2hop") or {}).get("hop1", []))
+            a_h1 = sorted(x["designator"] for x in ((at or {}).get("net_2hop") or {}).get("hop1", []))
+            if b_h1 != a_h1:
+                topology_changes.append({
+                    "task_id": tid,
+                    "before_hop1_components": b_h1,
+                    "after_hop1_components": a_h1,
+                    "added": sorted(set(a_h1) - set(b_h1)),
+                    "removed": sorted(set(b_h1) - set(a_h1)),
+                })
+
+    # 4. Physical keepout zone intrusion deltas
+    b_kz = {z["zone_id"]: z for z in inspect_all_keepout_zones(before_snapshot)}
+    a_kz = {z["zone_id"]: z for z in inspect_all_keepout_zones(after_snapshot)}
+    keepout_deltas: list[dict[str, Any]] = []
+    remaining_keepout_intrusions = 0
+
+    for zid in sorted(set(b_kz.keys()) | set(a_kz.keys())):
+        bz = b_kz.get(zid)
+        az = a_kz.get(zid)
+        b_cnt = (
+            len(bz["intruding_lines"]) + len(bz["intruding_vias"]) + len(bz["intruding_pours"])
+            if bz else 0
+        )
+        a_cnt = (
+            len(az["intruding_lines"]) + len(az["intruding_vias"]) + len(az["intruding_pours"])
+            if az else 0
+        )
+        remaining_keepout_intrusions += a_cnt
+        entry = {
+            "zone_id": zid,
+            "before_intrusion_count": b_cnt,
+            "after_intrusion_count": a_cnt,
+            "delta_intrusions": a_cnt - b_cnt,
+            "cleared": b_cnt > 0 and a_cnt == 0,
+        }
+        keepout_deltas.append(entry)
+        if b_cnt > 0 and a_cnt == 0:
+            resolved_flags.append({"task_id": f"KEEPOUT_{zid}", "before_flag": f"INTRUSIONS_{b_cnt}", "after_flag": "CLEAN"})
+        elif b_cnt == 0 and a_cnt > 0:
+            regressed_flags.append({"task_id": f"KEEPOUT_{zid}", "before_flag": "CLEAN", "after_flag": f"INTRUSIONS_{a_cnt}"})
+        elif a_cnt > 0:
+            remaining_flags.append({"task_id": f"KEEPOUT_{zid}", "before_flag": f"INTRUSIONS_{b_cnt}", "after_flag": f"INTRUSIONS_{a_cnt}"})
+
+    return {
+        "before_board": before_snapshot.project_name,
+        "after_board": after_snapshot.project_name,
+        "resolved_count": len(resolved_flags),
+        "regressed_count": len(regressed_flags),
+        "remaining_issue_count": len(remaining_flags),
+        "all_baseline_issues_cleared": len(remaining_flags) == 0 and len(resolved_flags) > 0,
+        "distance_deltas_mm": distance_deltas_mm,
+        "en_pin_changes": en_pin_changes,
+        "topology_changes": topology_changes,
+        "keepout_deltas": keepout_deltas,
+        "resolved_flags": resolved_flags,
+        "regressed_flags": regressed_flags,
+        "remaining_flags": remaining_flags,
+    }
