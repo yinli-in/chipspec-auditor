@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .keepout import inspect_all_keepout_zones
+from .models import ComponentInfo, ProjectSnapshot
+from .pdf_tools import compact_pdf_toc_index
+from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf
+
+# Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
+POWER_PIN_RE = re.compile(r"^(?:V?IN\d*|V?OUT\d*|VCC\d*|VDD[A-Z0-9_]*|VBAT|VBUS|V3|AVDD|DVDD|PVDD|VREF\+?)$", re.I)
+POWER_OUT_PIN_RE = re.compile(r"^(?:V?OUT\d*|SW\d*)$", re.I)
+GND_PIN_RE = re.compile(r"^(?:GND\d*|VSS[A-Z0-9_]*|AGND|DGND|PGND|AVSS|DVSS|EP|PAD)$", re.I)
+NC_PIN_RE = re.compile(r"^(?:NC\d*|N/C|DNC)$", re.I)
+RESET_BOOT_PIN_RE = re.compile(r"(?:^NRST$|^RESET$|^RST#?$|^EN$|^SHDN#?$|BOOT\d*$)", re.I)
+RESET_ONLY_RE = re.compile(r"(?:^NRST$|^RESET$|^RST#?$)", re.I)
+ENABLE_ONLY_RE = re.compile(r"(?:^EN$|^SHDN#?$)", re.I)
+SIGNAL_OUT_PIN_RE = re.compile(r"(?:^\d*OUT\d*$|OUT\d*$|_OUT$)", re.I)
+ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
+CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XIN|XOUT)", re.I)
+
+
+def _matches_pin_tokens(sname: str, pattern: re.Pattern[str]) -> bool:
+    """Match single or slash-separated compound pin names (e.g. 'VDD/VDDA', 'VSS/VSSA')."""
+    if pattern.match(sname):
+        return True
+    if "/" in sname:
+        tokens = [tok.strip() for tok in sname.split("/") if tok.strip()]
+        return bool(tokens) and all(pattern.match(tok) for tok in tokens)
+    return False
+
+
+@dataclass
+class EngineeringBaselines:
+    local_decoupling_max_mm: float = 5.0
+    bulk_cap_max_mm: float = 10.0
+    reset_cap_max_mm: float = 5.0
+    hf_cap_max_uf: float = 0.11
+    bulk_cap_min_uf: float = 0.47
+
+
+def _is_power_rail_net(net: str) -> bool:
+    n = (net or "").strip().upper()
+    if not n or is_gnd_net(n):
+        return False
+    return bool(re.match(r"^(?:\+?\d+V\d*|VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF)", n))
+
+
+def get_net_2hop_subgraph(
+    snapshot: ProjectSnapshot, net_name: str, exclude_designator: str | None = None
+) -> dict[str, Any]:
+    if not net_name:
+        return {"net": "", "hop1": [], "hop2": {}}
+    hop1: list[dict[str, Any]] = []
+    secondary_nets: set[str] = set()
+
+    for c in snapshot.components:
+        if exclude_designator and c.designator == exclude_designator:
+            continue
+        mp = [pnum for pnum, p in c.pads.items() if p.net == net_name]
+        if mp:
+            hop1.append({
+                "designator": c.designator,
+                "kind": c.kind,
+                "value": c.value_raw,
+                "mfr": c.manufacturer_part,
+                "pads": {pnum: c.pads[pnum].symbol_name or pnum for pnum in mp},
+                "other_nets": {pnum: p.net for pnum, p in c.pads.items() if pnum not in mp},
+            })
+            if len(c.pads) == 2:
+                for p in c.pads.values():
+                    if p.net and p.net != net_name and not is_gnd_net(p.net):
+                        secondary_nets.add(p.net)
+
+    hop2: dict[str, list[dict[str, Any]]] = {}
+    for snet in sorted(secondary_nets):
+        peers = []
+        for c in snapshot.components:
+            mp = [pnum for pnum, p in c.pads.items() if p.net == snet]
+            if mp:
+                peers.append({
+                    "designator": c.designator,
+                    "kind": c.kind,
+                    "value": c.value_raw,
+                    "all_nets": {pnum: f"{p.symbol_name or pnum}={p.net}" for pnum, p in c.pads.items()},
+                })
+        hop2[snet] = peers
+    return {"net": net_name, "hop1": hop1, "hop2": hop2}
+
+
+def find_caps_to_gnd(
+    snapshot: ProjectSnapshot, net_name: str, ref_x: float | None, ref_y: float | None
+) -> list[dict[str, Any]]:
+    if not net_name:
+        return []
+    found: list[dict[str, Any]] = []
+    for c in snapshot.components:
+        if not c.is_capacitor or len(c.pads) != 2:
+            continue
+        p_vals = list(c.pads.values())
+        n0, n1 = p_vals[0].net, p_vals[1].net
+        mp = None
+        if n0 == net_name and is_gnd_net(n1):
+            mp = p_vals[0]
+        elif n1 == net_name and is_gnd_net(n0):
+            mp = p_vals[1]
+        if mp:
+            d_mm = None
+            if ref_x is not None and ref_y is not None and mp.x_mil is not None and mp.y_mil is not None:
+                d_mm = round(mil_to_mm(math.hypot(mp.x_mil - ref_x, mp.y_mil - ref_y)), 2)
+            found.append({
+                "designator": c.designator,
+                "lcsc_part": c.lcsc_part,
+                "value": c.value_raw,
+                "cap_uf": parse_capacitance_uf(c.value_raw),
+                "distance_mm": d_mm,
+            })
+    found.sort(key=lambda x: (x["distance_mm"] is None, x["distance_mm"] if x["distance_mm"] is not None else 1e9))
+    return found
+
+
+def evaluate_power_cap_baseline(caps: list[dict[str, Any]], b: EngineeringBaselines) -> dict[str, Any]:
+    """
+    Parallel-cap-safe deterministic engineering layout baseline (explicitly separated from datasheet text!).
+    Protects valid parallel decoupling: close HF cap (<=100nF within 5mm) + nearby bulk cap (<=10mm) -> WITHIN_BASELINE.
+    """
+    if not caps:
+        return {
+            "deterministic_layout_flag": "MISSING_CAP",
+            "engineering_baseline_mm": b.local_decoupling_max_mm,
+            "baseline_note": "No decoupling capacitor to GND found on this power rail.",
+        }
+    with_dist = [c for c in caps if c["distance_mm"] is not None]
+    if not with_dist:
+        return {
+            "deterministic_layout_flag": "NO_COORDINATES",
+            "engineering_baseline_mm": b.local_decoupling_max_mm,
+            "baseline_note": "Capacitors found in netlist, but PCB coordinates are unavailable.",
+        }
+    nearest = with_dist[0]
+    within_local = [c for c in with_dist if c["distance_mm"] <= b.local_decoupling_max_mm]
+    if not within_local:
+        return {
+            "deterministic_layout_flag": "EXCEEDS_BASELINE",
+            "engineering_baseline_mm": b.local_decoupling_max_mm,
+            "nearest_mm": nearest["distance_mm"],
+            "baseline_note": (
+                f"Engineering PCB baseline (NOT a datasheet number): nearest cap {nearest['designator']} "
+                f"is {nearest['distance_mm']}mm > {b.local_decoupling_max_mm}mm. Keep datasheet qualitative text separate."
+            ),
+        }
+
+    hf_close = [c for c in within_local if c["cap_uf"] is not None and c["cap_uf"] <= b.hf_cap_max_uf]
+    bulk_nearby = [
+        c for c in with_dist
+        if c["cap_uf"] is not None and c["cap_uf"] >= b.bulk_cap_min_uf and c["distance_mm"] <= b.bulk_cap_max_mm
+    ]
+    if hf_close and bulk_nearby:
+        return {
+            "deterministic_layout_flag": "WITHIN_BASELINE",
+            "engineering_baseline_mm": b.local_decoupling_max_mm,
+            "parallel_decoupling_ok": True,
+            "baseline_note": (
+                f"Parallel decoupling within engineering baseline: HF cap {hf_close[0]['designator']} ({hf_close[0]['value']}) "
+                f"@ {hf_close[0]['distance_mm']}mm <= {b.local_decoupling_max_mm}mm + bulk cap {bulk_nearby[0]['designator']} "
+                f"({bulk_nearby[0]['value']}) @ {bulk_nearby[0]['distance_mm']}mm <= {b.bulk_cap_max_mm}mm."
+            ),
+        }
+    return {
+        "deterministic_layout_flag": "WITHIN_BASELINE",
+        "engineering_baseline_mm": b.local_decoupling_max_mm,
+        "nearest_mm": nearest["distance_mm"],
+        "baseline_note": f"Nearest cap {nearest['designator']} ({nearest['value']}) @ {nearest['distance_mm']}mm <= {b.local_decoupling_max_mm}mm.",
+    }
+
+
+def _find_downstream_ics_on_regulator_out(snapshot: ProjectSnapshot, ic: ComponentInfo) -> list[dict[str, Any]]:
+    out_loads: list[dict[str, Any]] = []
+    for pnum, pad in ic.pads.items():
+        sname = (pad.symbol_name or "").strip()
+        net = pad.net.strip()
+        if POWER_OUT_PIN_RE.match(sname) and _is_power_rail_net(net):
+            fed_ics = [
+                f"{other.designator}({other.manufacturer_part or other.lcsc_part or ''})"
+                for other in snapshot.components
+                if other.designator != ic.designator and other.kind == "IC"
+                and any(op.net == net for op in other.pads.values())
+            ]
+            if fed_ics:
+                out_loads.append({"out_pin": f"Pin {pnum}({sname})", "rail": net, "downstream_ics": fed_ics})
+    return out_loads
+
+
+def discover_ic_tasks(
+    snapshot: ProjectSnapshot, ic: ComponentInfo, baselines: EngineeringBaselines | None = None
+) -> list[dict[str, Any]]:
+    """Zero chip-model hardcoding discovery driven solely by universal symbol pin roles & 2-hop topology."""
+    b = baselines or EngineeringBaselines()
+    tasks: list[dict[str, Any]] = []
+    floating_analog: list[str] = []
+
+    for pnum, pad in ic.pads.items():
+        sname = (pad.symbol_name or "").strip()
+        net = pad.net.strip()
+        if not sname or NC_PIN_RE.match(sname) or _matches_pin_tokens(sname, GND_PIN_RE):
+            continue
+
+        if _matches_pin_tokens(sname, POWER_PIN_RE) and _is_power_rail_net(net):
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil)
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
+                "category": "power_decoupling",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "caps_to_gnd": caps,
+                "layout_baseline": evaluate_power_cap_baseline(caps, b),
+            })
+            continue
+
+        if RESET_BOOT_PIN_RE.search(sname):
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil) if net else []
+            sub = get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}}
+            entry: dict[str, Any] = {
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_CTRL",
+                "category": "control_reset_boot",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "caps_to_gnd": caps,
+                "net_2hop": sub,
+            }
+            if RESET_ONLY_RE.search(sname) and caps and caps[0]["distance_mm"] is not None:
+                nearest = caps[0]
+                if nearest["distance_mm"] > b.reset_cap_max_mm:
+                    entry["layout_baseline"] = {
+                        "deterministic_layout_flag": "EXCEEDS_BASELINE",
+                        "engineering_baseline_mm": b.reset_cap_max_mm,
+                        "nearest_mm": nearest["distance_mm"],
+                        "baseline_note": (
+                            f"Engineering PCB baseline (NOT a datasheet number): reset cap {nearest['designator']} "
+                            f"is {nearest['distance_mm']}mm > {b.reset_cap_max_mm}mm. Keep datasheet qualitative text separate."
+                        ),
+                    }
+                else:
+                    entry["layout_baseline"] = {
+                        "deterministic_layout_flag": "WITHIN_BASELINE",
+                        "engineering_baseline_mm": b.reset_cap_max_mm,
+                        "nearest_mm": nearest["distance_mm"],
+                    }
+            if ENABLE_ONLY_RE.search(sname) and not net:
+                downstream = _find_downstream_ics_on_regulator_out(snapshot, ic)
+                if downstream:
+                    entry["downstream_power_loads"] = downstream
+                    entry["functional_warning"] = (
+                        "Unconnected enable pin on a regulator feeding active downstream ICs; "
+                        "verify in datasheet whether leaving EN open disables the regulator."
+                    )
+            tasks.append(entry)
+            continue
+
+        if SIGNAL_OUT_PIN_RE.search(sname) and not _is_power_rail_net(net) and not CLOCK_PIN_RE.search(sname):
+            if net:
+                tasks.append({
+                    "task_id": f"{ic.designator}_PIN{pnum}_{sname}_OUTPUT_LOAD",
+                    "category": "signal_output_topology",
+                    "pin": pnum,
+                    "symbol": sname,
+                    "net": net,
+                    "net_2hop": get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator),
+                })
+            else:
+                floating_analog.append(f"Pin {pnum}({sname})")
+            continue
+
+        if not net and ANALOG_IN_PIN_RE.search(sname):
+            floating_analog.append(f"Pin {pnum}({sname})")
+
+    if floating_analog:
+        tasks.append({
+            "task_id": f"{ic.designator}_FLOATING_UNUSED_PINS",
+            "category": "floating_unused_pins",
+            "pins": floating_analog,
+        })
+
+    return tasks
+
+
+def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | None = None) -> dict[str, Any]:
+    """Single-call deterministic whole-board discovery."""
+    b = baselines or EngineeringBaselines()
+    ics_overview = []
+    for c in snapshot.components:
+        if c.kind != "IC":
+            continue
+        tasks = discover_ic_tasks(snapshot, c, b)
+        ics_overview.append({
+            "designator": c.designator,
+            "lcsc_part": c.lcsc_part,
+            "manufacturer_part": c.manufacturer_part,
+            "footprint": c.footprint_name,
+            "pdf_id": c.pdf_id,
+            "has_datasheet_url": bool(c.datasheet_url),
+            "discovered_task_ids": [t["task_id"] for t in tasks],
+        })
+    return {
+        "board_name": snapshot.project_name,
+        "mode": snapshot.mode,
+        "engineering_baselines_mm": {
+            "local_decoupling_max_mm": b.local_decoupling_max_mm,
+            "bulk_cap_max_mm": b.bulk_cap_max_mm,
+            "reset_cap_max_mm": b.reset_cap_max_mm,
+            "note": "Engineering baselines are tool-level layout thresholds and MUST NOT be misattributed to manufacturer datasheets.",
+        },
+        "ics": ics_overview,
+        "keepout_audits": inspect_all_keepout_zones(snapshot),
+        "warnings": list(snapshot.warnings),
+    }
+
+
+def inspect_ic_context(
+    snapshot: ProjectSnapshot,
+    designators: list[str],
+    pdf_dir: Path | None = None,
+    baselines: EngineeringBaselines | None = None,
+) -> dict[str, Any]:
+    """Batched multi-IC context with deduplicated compact PDF TOC index (zero bulky page dumps)."""
+    b = baselines or EngineeringBaselines()
+    by_des = {c.designator.upper(): c for c in snapshot.components}
+    ics_out = []
+    pdf_indices: dict[str, dict[str, Any]] = {}
+
+    for des in designators:
+        ic = by_des.get(des.upper())
+        if ic is None:
+            ics_out.append({"designator": des, "error": "IC not found"})
+            continue
+        pid = ic.pdf_id
+        if pid and pid not in pdf_indices and pdf_dir is not None:
+            pdf_file = pdf_dir / f"{pid}.pdf"
+            if pdf_file.exists():
+                try:
+                    pdf_indices[pid] = compact_pdf_toc_index(pdf_file, pid)
+                except Exception as exc:
+                    pdf_indices[pid] = {"pdf_id": pid, "error": str(exc)}
+        ics_out.append({
+            "designator": ic.designator,
+            "lcsc_part": ic.lcsc_part,
+            "manufacturer_part": ic.manufacturer_part,
+            "footprint": ic.footprint_name,
+            "pdf_id": pid,
+            "pads": {k: {"sym": v.symbol_name, "net": v.net} for k, v in ic.pads.items()},
+            "discovered_tasks": discover_ic_tasks(snapshot, ic, b),
+        })
+    return {"ics": ics_out, "deduplicated_pdf_toc_index": pdf_indices}

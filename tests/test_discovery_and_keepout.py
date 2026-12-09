@@ -1,0 +1,267 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import pymupdf
+
+from chipspec_auditor.discovery import (
+    EngineeringBaselines,
+    discover_board,
+    evaluate_power_cap_baseline,
+    inspect_ic_context,
+)
+from chipspec_auditor.eprj3_parser import parse_eprj3_offline
+from chipspec_auditor.keepout import diff_audit_reports, inspect_region_keepout
+from chipspec_auditor.models import (
+    ComponentInfo,
+    KeepoutZone,
+    PadInfo,
+    PourInfo,
+    ProjectSnapshot,
+    TraceSegment,
+    ViaInfo,
+)
+
+
+def _cap(des: str, val: str, net_pwr: str, net_gnd: str, x_mil: float, y_mil: float) -> ComponentInfo:
+    return ComponentInfo(
+        primitive_id=f"id_{des}",
+        designator=des,
+        value_raw=val,
+        x_mil=x_mil,
+        y_mil=y_mil,
+        layer=1,
+        kind="CAP",
+        pads={
+            "1": PadInfo("1", net_pwr, x_mil, y_mil, 1, "cli_rotated"),
+            "2": PadInfo("2", net_gnd, x_mil + 40.0, y_mil, 1, "cli_rotated"),
+        },
+    )
+
+
+def _build_synthetic_eprj3_with_esch2_only_symbols(root: Path, sch_subdir: str = "sheet") -> Path:
+    """Create a minimal real-format .eprj3 folder where SYMBOL docs live ONLY in .esch2 (not in .epcb2)."""
+    proj_dir = root / "demo_proj"
+    (proj_dir / "pcb").mkdir(parents=True)
+    (proj_dir / sch_subdir).mkdir(parents=True)
+    eprj = proj_dir / "demo_proj.eprj3"
+    eprj.write_text("{}", encoding="utf-8")
+
+    sym_uuid = "sym-uuid-1111"
+    dev_uuid = "dev-uuid-2222"
+    fp_uuid = "fp-uuid-3333"
+
+    # Schematic sheet holds SYMBOL + SCH_PAGE Designator/Device -> Symbol mapping
+    esch_lines = [
+        f'{{"type":"DOCHEAD","ticket":1}}||{{"docType":"SYMBOL","uuid":"{sym_uuid}"}}|',
+        '{"type":"META","ticket":2}||{ "title":"GENERIC_REG_XYZ" }|',
+        '{"type":"PIN","ticket":3,"id":"p1"}||{}|',
+        '{"type":"ATTR","ticket":4,"id":"a1"}||{"parentId":"p1","key":"Pin Number","value":"1"}|',
+        '{"type":"ATTR","ticket":5,"id":"a2"}||{"parentId":"p1","key":"Pin Name","value":"IN"}|',
+        '{"type":"PIN","ticket":6,"id":"p2"}||{}|',
+        '{"type":"ATTR","ticket":7,"id":"a3"}||{"parentId":"p2","key":"Pin Number","value":"2"}|',
+        '{"type":"ATTR","ticket":8,"id":"a4"}||{"parentId":"p2","key":"Pin Name","value":"GND"}|',
+        '{"type":"PIN","ticket":9,"id":"p3"}||{}|',
+        '{"type":"ATTR","ticket":10,"id":"a5"}||{"parentId":"p3","key":"Pin Number","value":"3"}|',
+        '{"type":"ATTR","ticket":11,"id":"a6"}||{"parentId":"p3","key":"Pin Name","value":"EN"}|',
+        '{"type":"PIN","ticket":12,"id":"p4"}||{}|',
+        '{"type":"ATTR","ticket":13,"id":"a7"}||{"parentId":"p4","key":"Pin Number","value":"4"}|',
+        '{"type":"ATTR","ticket":14,"id":"a8"}||{"parentId":"p4","key":"Pin Name","value":"OUT"}|',
+        '{"type":"DOCHEAD","ticket":20}||{"docType":"SCH_PAGE","uuid":"page-1"}|',
+        '{"type":"COMPONENT","ticket":21,"id":"sch_u1"}||{}|',
+        '{"type":"ATTR","ticket":22,"id":"sa1"}||{"parentId":"sch_u1","key":"Designator","value":"U1"}|',
+        f'{{"type":"ATTR","ticket":23,"id":"sa2"}}||{{"parentId":"sch_u1","key":"Symbol","value":"{sym_uuid}"}}|',
+        f'{{"type":"ATTR","ticket":24,"id":"sa3"}}||{{"parentId":"sch_u1","key":"Device","value":"{dev_uuid}"}}|',
+    ]
+    (proj_dir / sch_subdir / "p1.esch2").write_text("\n".join(esch_lines) + "\n", encoding="utf-8")
+
+    # PCB file intentionally omits SYMBOL docs and Symbol attr on COMPONENT!
+    epcb_lines = [
+        f'{{"type":"DOCHEAD","ticket":1}}||{{"docType":"DEVICE","uuid":"{dev_uuid}"}}|',
+        '{"type":"META","ticket":2}||{"title":"REG_NO_SYM_IN_PCB","attributes":{"Supplier Part":"C999999","Manufacturer Part":"REG_NO_SYM_IN_PCB"}}|',
+        f'{{"type":"DOCHEAD","ticket":3}}||{{"docType":"FOOTPRINT","uuid":"{fp_uuid}"}}|',
+        '{"type":"META","ticket":4}||{"title":"SOT-23-5"}|',
+        '{"type":"PAD","ticket":5,"id":"fp1"}||{"num":"1","centerX":0,"centerY":0,"layerId":1}|',
+        '{"type":"PAD","ticket":6,"id":"fp2"}||{"num":"2","centerX":0,"centerY":40,"layerId":1}|',
+        '{"type":"PAD","ticket":7,"id":"fp3"}||{"num":"3","centerX":0,"centerY":80,"layerId":1}|',
+        '{"type":"PAD","ticket":8,"id":"fp4"}||{"num":"4","centerX":100,"centerY":0,"layerId":1}|',
+        '{"type":"DOCHEAD","ticket":10}||{"docType":"PCB","uuid":"pcb-1"}|',
+        '{"type":"COMPONENT","ticket":11,"id":"c_u1"}||{"x":100,"y":100,"angle":0,"layerId":1}|',
+        '{"type":"ATTR","ticket":12,"id":"ca1"}||{"parentId":"c_u1","key":"Designator","value":"U1"}|',
+        f'{{"type":"ATTR","ticket":13,"id":"ca2"}}||{{"parentId":"c_u1","key":"Device","value":"{dev_uuid}"}}|',
+        f'{{"type":"ATTR","ticket":14,"id":"ca3"}}||{{"parentId":"c_u1","key":"Footprint","value":"{fp_uuid}"}}|',
+        '{"type":"PAD_NET","ticket":15,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"1\\"]"}||{"padNet":"+5V"}|',
+        '{"type":"PAD_NET","ticket":16,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"2\\"]"}||{"padNet":"GND"}|',
+        '{"type":"PAD_NET","ticket":17,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"3\\"]"}||{"padNet":""}|',
+        '{"type":"PAD_NET","ticket":18,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"4\\"]"}||{"padNet":"+3V3"}|',
+    ]
+    (proj_dir / "pcb" / "pcb1.epcb2").write_text("\n".join(epcb_lines) + "\n", encoding="utf-8")
+    return eprj
+
+
+class TestDiscoveryAndKeepout(unittest.TestCase):
+    def test_parallel_decoupling_protection_prevents_false_positive(self) -> None:
+        baselines = EngineeringBaselines()
+        # Case A: 100nF close (2.0mm) + 1uF nearby (4.6mm)
+        caps_a = [
+            {"designator": "C10", "value": "100nF", "cap_uf": 0.1, "distance_mm": 2.0},
+            {"designator": "C11", "value": "1uF", "cap_uf": 1.0, "distance_mm": 4.6},
+        ]
+        res_a = evaluate_power_cap_baseline(caps_a, baselines)
+        self.assertEqual(res_a["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertTrue(res_a.get("parallel_decoupling_ok"))
+
+        # Case B: 100nF close (3.8mm <= 5.0mm) + 10uF bulk (8.5mm <= 10.0mm) -> STILL WITHIN_BASELINE!
+        caps_b = [
+            {"designator": "C12", "value": "100nF", "cap_uf": 0.1, "distance_mm": 3.8},
+            {"designator": "C13", "value": "10uF", "cap_uf": 10.0, "distance_mm": 8.5},
+        ]
+        res_b = evaluate_power_cap_baseline(caps_b, baselines)
+        self.assertEqual(res_b["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertTrue(res_b.get("parallel_decoupling_ok"))
+
+    def test_distant_caps_and_floating_en_downstream_tracking(self) -> None:
+        # Generic unknown part numbers to prove zero chip-model hardcoding
+        u_reg = ComponentInfo(
+            primitive_id="u1",
+            designator="U1",
+            manufacturer_part="UNKNOWN_REG_9000",
+            kind="IC",
+            pdf_id="UNKNOWN_REG_9000",
+            pads={
+                "1": PadInfo("1", "+5V", 0.0, 0.0, 1, "cli_rotated", symbol_name="IN"),
+                "2": PadInfo("2", "GND", 0.0, 40.0, 1, "cli_rotated", symbol_name="GND"),
+                "3": PadInfo("3", "", 0.0, 80.0, 1, "cli_rotated", symbol_name="EN"),
+                "5": PadInfo("5", "+3V3", 100.0, 0.0, 1, "cli_rotated", symbol_name="OUT"),
+            },
+        )
+        u_mcu = ComponentInfo(
+            primitive_id="u9",
+            designator="U9",
+            manufacturer_part="UNKNOWN_MCU_48",
+            kind="IC",
+            pdf_id="UNKNOWN_MCU_48",
+            pads={
+                "6": PadInfo("6", "+3V3", 500.0, 0.0, 1, "cli_rotated", symbol_name="VDD/VDDA"),
+                "7": PadInfo("7", "GND", 500.0, 40.0, 1, "cli_rotated", symbol_name="VSS/VSSA"),
+                "10": PadInfo("10", "NRST_NET", 500.0, 100.0, 1, "cli_rotated", symbol_name="NRST"),
+                "36": PadInfo("36", "SWCLK", 500.0, 200.0, 1, "cli_rotated", symbol_name="PA14-BOOT0"),
+            },
+        )
+        # C_IN @ 1.5mm (OK), C_OUT @ 8.2mm (EXCEEDS), C_NRST @ 11.5mm (EXCEEDS)
+        c_in = _cap("C1", "1uF", "+5V", "GND", 59.0, 0.0)
+        c_out = _cap("C2", "1uF", "+3V3", "GND", 422.8, 0.0)  # 322.8 mil = 8.20 mm from U1.5 (100,0)
+        c_nrst = _cap("C3", "100nF", "NRST_NET", "GND", 952.8, 100.0)  # 452.8 mil = 11.50 mm from U9.10
+
+        snap = ProjectSnapshot("generic_board", "/tmp/g.json", "json_snapshot", [u_reg, u_mcu, c_in, c_out, c_nrst])
+        disc = discover_board(snap)
+        self.assertEqual(len(disc["ics"]), 2)
+
+        ctx = inspect_ic_context(snap, ["U1", "U9"])
+        u1_tasks = {t["task_id"]: t for t in ctx["ics"][0]["discovered_tasks"]}
+        u9_tasks = {t["task_id"]: t for t in ctx["ics"][1]["discovered_tasks"]}
+
+        # U1 IN within baseline, OUT exceeds 5.0mm baseline (and explicitly notes NOT datasheet)
+        self.assertEqual(u1_tasks["U1_PIN1_IN_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        out_bl = u1_tasks["U1_PIN5_OUT_DECOUPLING"]["layout_baseline"]
+        self.assertEqual(out_bl["deterministic_layout_flag"], "EXCEEDS_BASELINE")
+        self.assertIn("NOT a datasheet number", out_bl["baseline_note"])
+
+        # Floating EN tracks downstream active load IC (U9 on +3V3)
+        en_task = u1_tasks["U1_PIN3_EN_CTRL"]
+        self.assertIn("downstream_power_loads", en_task)
+        self.assertEqual(en_task["downstream_power_loads"][0]["rail"], "+3V3")
+        self.assertTrue(any("U9" in x for x in en_task["downstream_power_loads"][0]["downstream_ics"]))
+
+        # U9 compound VDD/VDDA discovered, NRST exceeds baseline, PA14-BOOT0 discovered
+        self.assertIn("U9_PIN6_VDD/VDDA_DECOUPLING", u9_tasks)
+        self.assertEqual(u9_tasks["U9_PIN10_NRST_CTRL"]["layout_baseline"]["deterministic_layout_flag"], "EXCEEDS_BASELINE")
+        self.assertIn("U9_PIN36_PA14-BOOT0_CTRL", u9_tasks)
+
+    def test_inspect_ic_context_deduplicates_shared_pdf_toc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_dir = Path(td)
+            pdf_path = pdf_dir / "SHARED_CMP.pdf"
+            with pymupdf.open() as doc:
+                p = doc.new_page()
+                p.insert_text((72, 72), "Layout Guidelines for open-collector output comparator.")
+                doc.set_toc([[1, "Layout Guidelines", 1], [1, "Revision History", 1]])
+                doc.save(pdf_path)
+
+            u6 = ComponentInfo("u6", "U6", kind="IC", pdf_id="SHARED_CMP", pads={"1": PadInfo("1", "OUTA", 0, 0, 1, "cli_rotated", symbol_name="1OUT")})
+            u7 = ComponentInfo("u7", "U7", kind="IC", pdf_id="SHARED_CMP", pads={"1": PadInfo("1", "OUTB", 0, 0, 1, "cli_rotated", symbol_name="1OUT")})
+            snap = ProjectSnapshot("dup_pdf", "/tmp/d.json", "json_snapshot", [u6, u7])
+
+            ctx = inspect_ic_context(snap, ["U6", "U7"], pdf_dir=pdf_dir)
+            self.assertEqual(len(ctx["ics"]), 2)
+            self.assertEqual(list(ctx["deduplicated_pdf_toc_index"].keys()), ["SHARED_CMP"])
+            self.assertEqual(ctx["deduplicated_pdf_toc_index"]["SHARED_CMP"]["toc_matches"][0]["title"], "Layout Guidelines")
+
+    def test_keepout_scanner_and_diff_audit_reports(self) -> None:
+        snap = ProjectSnapshot(
+            project_name="keepout_board",
+            project_path="/tmp/k.json",
+            mode="json_snapshot",
+            components=[
+                ComponentInfo(
+                    "x1", "X1", kind="XTAL",
+                    pads={"1": PadInfo("1", "OSC_IN", 150.0, 150.0, 1, "cli_rotated")},
+                )
+            ],
+            traces=[
+                TraceSegment("t_in", "SPI_CLK", 1, 50.0, 120.0, 250.0, 120.0, 6.0),
+                TraceSegment("t_other_layer", "SPI_MOSI", 2, 50.0, 120.0, 250.0, 120.0, 6.0),
+                TraceSegment("t_outside", "UART_TX", 1, 500.0, 500.0, 600.0, 500.0, 6.0),
+            ],
+            vias=[
+                ViaInfo("v_in", "SPI_CLK", 140.0, 140.0, 20.0, 10.0),
+                ViaInfo("v_out", "GND", 400.0, 400.0, 20.0, 10.0),
+            ],
+            pours=[
+                PourInfo("p_in", "GND", 1, 0.0, 0.0, 300.0, 300.0),
+                PourInfo("p_other_layer", "GND", 2, 0.0, 0.0, 300.0, 300.0),
+            ],
+            keepout_zones=[KeepoutZone("X1_KEEPOUT", 1, 100.0, 100.0, 200.0, 200.0, "Crystal keepout")],
+        )
+        res = inspect_region_keepout(snap, 100.0, 100.0, 200.0, 200.0, [1], zone_id="X1_KEEPOUT")
+        self.assertEqual([t["id"] for t in res["intruding_lines"]], ["t_in"])
+        self.assertEqual([v["id"] for v in res["intruding_vias"]], ["v_in"])
+        self.assertEqual([p["id"] for p in res["intruding_pours"]], ["p_in"])
+        self.assertEqual(len(res["pads_in_region"]), 1)
+
+        before = {"findings": [
+            {"task_id": "T1", "status": "FAIL", "tool_evidence": {"dist_mm": 8.2}},
+            {"task_id": "T2", "status": "PASS", "tool_evidence": {"dist_mm": 1.5}},
+        ]}
+        after = {"findings": [
+            {"task_id": "T1", "status": "PASS", "tool_evidence": {"dist_mm": 2.1}},
+            {"task_id": "T2", "status": "PASS", "tool_evidence": {"dist_mm": 1.5}},
+        ]}
+        diff = diff_audit_reports(before, after)
+        self.assertTrue(diff["all_fails_cleared"])
+        self.assertEqual(diff["delta_fails"], -1)
+        self.assertEqual([r["task_id"] for r in diff["resolved"]], ["T1"])
+        self.assertEqual(diff["regressed"], [])
+
+    def test_eprj3_parser_merges_esch2_symbol_pin_names_for_both_sheet_and_sch_dirs(self) -> None:
+        for subdir in ("sheet", "sch/Schematic1"):
+            with tempfile.TemporaryDirectory() as td:
+                eprj = _build_synthetic_eprj3_with_esch2_only_symbols(Path(td), sch_subdir=subdir)
+                snap = parse_eprj3_offline(eprj)
+                u1 = next(c for c in snap.components if c.designator == "U1")
+                self.assertEqual(u1.pads["1"].symbol_name, "IN")
+                self.assertEqual(u1.pads["2"].symbol_name, "GND")
+                self.assertEqual(u1.pads["3"].symbol_name, "EN")
+                self.assertEqual(u1.pads["4"].symbol_name, "OUT")
+
+                disc = discover_board(snap)
+                self.assertEqual(len(disc["ics"]), 1)
+                self.assertEqual(
+                    disc["ics"][0]["discovered_task_ids"],
+                    ["U1_PIN1_IN_DECOUPLING", "U1_PIN3_EN_CTRL", "U1_PIN4_OUT_DECOUPLING"],
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

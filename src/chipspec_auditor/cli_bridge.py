@@ -205,6 +205,7 @@ return { ok: true, components: compOut, highlighted, navigated, drcCount };
             if rc.get("mfr") and not comp.manufacturer_part:
                 comp.manufacturer_part = rc["mfr"]
             for rp in rc["pins"]:
+                existing_sym = comp.pads[rp["pad"]].symbol_name if rp["pad"] in comp.pads else None
                 comp.pads[rp["pad"]] = PadInfo(
                     pad_number=rp["pad"],
                     net=rp["net"],
@@ -212,6 +213,7 @@ return { ok: true, components: compOut, highlighted, navigated, drcCount };
                     y_mil=rp["y"],
                     layer=rp["layer"],
                     coord_source="cli_rotated",
+                    symbol_name=existing_sym,
                 )
 
         snapshot.mode = "online_merged"

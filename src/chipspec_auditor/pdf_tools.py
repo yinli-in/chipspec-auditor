@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import re
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+# Private Use Area (PUA) characters like \uF020 emitted by PDF icon/symbol fonts (caught in Codex blind audit)
+_PUA_RE = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\uFEFF]+")
+
+AUTO_KEYWORDS = [
+    "pin", "pinout", "layout", "guideline", "decoupling", "bypass", "capacitor",
+    "reset", "nrst", "power", "supply", "output", "open-collector", "open-drain",
+    "pull-up", "pullup", "application", "enable", "引脚", "布局", "指南", "上拉", "开漏", "集电极", "旁路", "电源",
+]
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def _require_pymupdf():
+    try:
+        import pymupdf  # type: ignore
+        return pymupdf
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyMuPDF (pymupdf) is required for PDF datasheet tools. Install with: pip install pymupdf"
+        ) from exc
+
+
+def sanitize_pdf_text(text: str) -> str:
+    """Strip PUA icon glyphs (\\uE000-\\uF8FF) and normalize line wraps cleanly for exact anchor matching."""
+    cleaned = _PUA_RE.sub(" ", text or "")
+    cleaned = re.sub(r"[ \t]*\r?\n[ \t]*", " ", cleaned)
+    cleaned = re.sub(r" {2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def check_pdf_text_quality(pdf_path: Path, sample_pages: int = 10) -> dict[str, Any]:
+    """Detect whether a PDF has usable extractable text vs. pure scanned images / garbled glyphs."""
+    pymupdf = _require_pymupdf()
+    with pymupdf.open(pdf_path) as doc:
+        total_pages = len(doc)
+        sample_n = min(total_pages, sample_pages)
+        raw_chars = 0
+        readable_chars = 0
+        for i in range(sample_n):
+            t = sanitize_pdf_text(doc[i].get_text())
+            raw_chars += len(t)
+            readable_chars += len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", t))
+    ratio = (readable_chars / raw_chars) if raw_chars > 0 else 0.0
+    is_text = raw_chars >= 200 and ratio >= 0.45
+    return {
+        "total_pages": total_pages,
+        "sampled_pages": sample_n,
+        "raw_chars": raw_chars,
+        "readable_ratio": round(ratio, 3),
+        "is_usable_text_pdf": is_text,
+    }
+
+
+def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[str, Any]:
+    """
+    Download a datasheet PDF from either a direct PDF URL or an LCSC HTML datasheet page
+    (automatically extracting embedded atta.szlcsc.com PDF links). Validates text extractability.
+    """
+    if dest_path.exists() and dest_path.stat().st_size > 4096:
+        q = check_pdf_text_quality(dest_path)
+        return {"ok": q["is_usable_text_pdf"], "source": "cache", "path": str(dest_path), "quality": q}
+
+    if not url or not url.strip():
+        return {"ok": False, "error": "NO_DATASHEET_URL"}
+
+    try:
+        req = urllib.request.Request(url.strip(), headers={"User-Agent": _DEFAULT_UA})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+        source = "direct_pdf"
+        if not data.startswith(b"%PDF-"):
+            html_txt = data.decode("utf-8", errors="ignore")
+            m = re.search(r"https?://atta\.szlcsc\.com/[^\s\"'<>]+\.pdf(?:\?[^\s\"'<>]*)?", html_txt, re.I)
+            if not m:
+                m = re.search(r"https?://[^\s\"'<>]+\.pdf(?:\?[^\s\"'<>]*)?", html_txt, re.I)
+            if not m:
+                return {"ok": False, "error": "HTML_NO_EMBEDDED_PDF_LINK", "url": url}
+            pdf_url = m.group(0)
+            req2 = urllib.request.Request(pdf_url, headers={"User-Agent": _DEFAULT_UA})
+            with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+                data = resp2.read()
+            source = "html_extracted_pdf"
+        if not data.startswith(b"%PDF-"):
+            return {"ok": False, "error": "RESPONSE_NOT_PDF", "url": url}
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(data)
+        q = check_pdf_text_quality(dest_path)
+        if not q["is_usable_text_pdf"]:
+            return {"ok": False, "error": "SCANNED_OR_GARBLED_PDF", "path": str(dest_path), "quality": q}
+        return {"ok": True, "source": source, "path": str(dest_path), "quality": q}
+    except Exception as exc:
+        return {"ok": False, "error": f"FETCH_FAILED: {exc}", "url": url}
+
+
+def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
+    """Return a compact, deduplicated TOC keyword index without dumping full pages into context."""
+    pymupdf = _require_pymupdf()
+    with pymupdf.open(pdf_path) as doc:
+        total_pages = len(doc)
+        toc = doc.get_toc()
+    toc_hits = [
+        {"title": sanitize_pdf_text(title), "page": page}
+        for _, title, page in toc
+        if any(k in title.lower() for k in AUTO_KEYWORDS)
+    ]
+    return {
+        "pdf_id": pdf_id,
+        "total_pages": total_pages,
+        "toc_matches": toc_hits[:20],
+    }
+
+
+def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5) -> dict[str, Any]:
+    """Full-text regex search across all pages with PUA glyph sanitization."""
+    pymupdf = _require_pymupdf()
+    pat = re.compile(query, re.I)
+    hits: list[dict[str, Any]] = []
+    with pymupdf.open(pdf_path) as doc:
+        total_pages = len(doc)
+        for idx in range(total_pages):
+            txt = sanitize_pdf_text(doc[idx].get_text())
+            m = pat.search(txt)
+            if m:
+                s = max(0, m.start() - 80)
+                e = min(len(txt), m.end() + 180)
+                hits.append({"page": idx + 1, "snippet": txt[s:e].strip()})
+                if len(hits) >= max_hits:
+                    break
+    return {"pdf_id": pdf_id, "query": query, "total_pages": total_pages, "hit_count": len(hits), "hits": hits}
+
+
+def read_pdf_pages(pdf_path: Path, pdf_id: str, pages: list[int], max_chars_per_page: int = 2600) -> dict[str, Any]:
+    """Read one or multiple pages in a single batched call with PUA glyph sanitization."""
+    pymupdf = _require_pymupdf()
+    out_pages: list[dict[str, Any]] = []
+    with pymupdf.open(pdf_path) as doc:
+        total_pages = len(doc)
+        for pg in pages:
+            if 1 <= pg <= total_pages:
+                txt = sanitize_pdf_text(doc[pg - 1].get_text())
+                out_pages.append({"page": pg, "text": txt[:max_chars_per_page]})
+            else:
+                out_pages.append({"page": pg, "error": f"Page {pg} out of range 1..{total_pages}"})
+    return {"pdf_id": pdf_id, "total_pages": total_pages, "pages": out_pages}
+
+
+def extract_verbatim_from_page(pdf_path: Path, page: int, anchor: str) -> tuple[bool, str | None]:
+    """Deterministically extract exact verbatim text from the real PDF page around `anchor`."""
+    if not isinstance(page, int) or isinstance(page, bool) or not anchor or not anchor.strip():
+        return False, None
+    pymupdf = _require_pymupdf()
+    with pymupdf.open(pdf_path) as doc:
+        if page < 1 or page > len(doc):
+            return False, None
+        raw_page_text = doc[page - 1].get_text()
+
+    flat = sanitize_pdf_text(raw_page_text)
+    anc = sanitize_pdf_text(anchor)
+    if not anc:
+        return False, None
+    m = re.search(re.escape(anc), flat, re.I)
+    if m:
+        s, e = m.start(), m.end()
+    else:
+        # Space-insensitive + micro-normalized fallback for Chinese/wrapped lines
+        chars: list[str] = []
+        idx_map: list[int] = []
+        for idx, ch in enumerate(flat):
+            if not ch.isspace():
+                chars.append(ch.lower().replace("µ", "u").replace("μ", "u"))
+                idx_map.append(idx)
+        needle = re.sub(r"\s+", "", anc.lower().replace("µ", "u").replace("μ", "u"))
+        pos = "".join(chars).find(needle)
+        if pos == -1:
+            return False, None
+        s = idx_map[pos]
+        e = idx_map[min(len(idx_map) - 1, pos + len(needle) - 1)] + 1
+
+    left = max(0, s - 60)
+    right = min(len(flat), e + 150)
+    return True, flat[left:right].strip()

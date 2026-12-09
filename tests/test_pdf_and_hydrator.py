@@ -1,0 +1,238 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from unittest.mock import patch
+
+import pymupdf
+
+from chipspec_auditor.pdf_tools import (
+    check_pdf_text_quality,
+    compact_pdf_toc_index,
+    extract_verbatim_from_page,
+    read_pdf_pages,
+    sanitize_pdf_text,
+    search_pdf_pages,
+)
+from chipspec_auditor.report_hydrator import hydrate_audit_report
+
+
+def _make_sample_pdf(path: Path) -> None:
+    with pymupdf.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_text(
+            (72, 72),
+            "1. Layout Guidelines\n"
+            "Place input and output capacitors as close as possible to the device pins.\n"
+            "Ensure a low-impedance ground return path for stability and transient performance.\n"
+            "Additional text to ensure extractable text quality threshold passes cleanly.\n"
+            "The device requires an external 1.0 uF ceramic capacitor on IN and OUT rails.",
+        )
+        p2 = doc.new_page()
+        p2.insert_text(
+            (72, 72),
+            "2. NRST Pin Details\n"
+            "The NRST pin has a permanent pull-up\n"
+            "resistor RPU internally.\n"
+            "An external 100 nF capacitor is recommended close to the NRST pin for noise filtering.",
+        )
+        doc.set_toc([[1, "Layout Guidelines", 1], [1, "NRST Pin Details", 2]])
+        doc.save(path)
+
+
+class _FakePage:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def get_text(self) -> str:
+        return self._text
+
+
+class _FakeDoc:
+    def __init__(self, pages: list[str]) -> None:
+        self._pages = [_FakePage(t) for t in pages]
+        self.closed = False
+
+    def __enter__(self) -> "_FakeDoc":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.closed = True
+
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def __getitem__(self, idx: int) -> _FakePage:
+        return self._pages[idx]
+
+
+class TestPdfToolsAndHydrator(unittest.TestCase):
+    def test_sanitize_pdf_text_strips_pua_and_normalizes_whitespace(self) -> None:
+        raw = "permanent \uf020 pull-up\r\nresistor\u200b  (RPU)\uf8ff"
+        self.assertEqual(sanitize_pdf_text(raw), "permanent pull-up resistor (RPU)")
+
+    def test_extract_verbatim_strips_pua_inside_pdf_page_and_closes_doc(self) -> None:
+        fake_doc = _FakeDoc([
+            "Page 1 intro.",
+            "The NRST pin features a permanent \uf020 pull-up\nresistor (RPU) internally.",
+        ])
+        with patch("pymupdf.open", return_value=fake_doc):
+            ok, quote = extract_verbatim_from_page(Path("dummy.pdf"), 2, "permanent pull-up resistor (RPU)")
+        self.assertTrue(fake_doc.closed)
+        self.assertTrue(ok)
+        self.assertIsNotNone(quote)
+        self.assertIn("permanent pull-up resistor (RPU)", quote or "")
+
+    def test_pdf_tools_end_to_end_and_no_windows_file_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = Path(td) / "TEST_CHIP.pdf"
+            _make_sample_pdf(pdf_path)
+
+            q = check_pdf_text_quality(pdf_path)
+            self.assertTrue(q["is_usable_text_pdf"])
+            self.assertEqual(q["total_pages"], 2)
+
+            toc = compact_pdf_toc_index(pdf_path, "TEST_CHIP")
+            self.assertEqual(len(toc["toc_matches"]), 2)
+
+            srch = search_pdf_pages(pdf_path, "TEST_CHIP", r"permanent pull-up")
+            self.assertEqual(srch["hit_count"], 1)
+            self.assertEqual(srch["hits"][0]["page"], 2)
+
+            pages = read_pdf_pages(pdf_path, "TEST_CHIP", [1, 2, 99])
+            self.assertEqual(len(pages["pages"]), 3)
+            self.assertIn("as close as possible", pages["pages"][0]["text"])
+            self.assertIn("permanent pull-up resistor", pages["pages"][1]["text"])
+            self.assertIn("error", pages["pages"][2])
+
+            ok, quote = extract_verbatim_from_page(pdf_path, 2, "permanent pull-up resistor")
+            self.assertTrue(ok)
+            self.assertIsNotNone(quote)
+            self.assertIn("permanent pull-up resistor", quote or "")
+
+            # Proves all pymupdf handles were properly closed via `with` context managers on Windows
+            pdf_path.unlink()
+            self.assertFalse(pdf_path.exists())
+
+    def test_hydrate_valid_three_column_report_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_dir = Path(td)
+            _make_sample_pdf(pdf_dir / "TEST_CHIP.pdf")
+
+            draft = {
+                "findings": [
+                    {
+                        "task_id": "U1_PIN5_OUT_DECOUPLING",
+                        "status": "FAIL",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1,
+                        "quote_anchor": "as close as possible to the device pins",
+                        "datasheet_requirement": "Datasheet qualitatively requires placing the output capacitor as close as possible to the device pins.",
+                        "engineering_baseline": {"metric": "local_decoupling_max_mm", "limit_mm": 5.0, "source": "tool_engineering_baseline"},
+                        "tool_evidence": {"nearest_cap": "C2", "distance_mm": 8.2, "flag": "EXCEEDS_BASELINE"},
+                        "reasoning": "Datasheet qualitatively states as close as possible; tool engineering baseline is 5.0mm and measured distance is 8.2mm.",
+                    },
+                    {
+                        "task_id": "U9_PIN36_BOOT0_CTRL",
+                        "status": "NOT_IN_DATASHEET",
+                        "pdf_id": None,
+                        "datasheet_page": None,
+                        "quote_anchor": None,
+                        "datasheet_requirement": "NOT_IN_DATASHEET: external BOOT0 termination rule is not defined in the provided PDF.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"pin": "36", "net": "SWCLK"},
+                    },
+                ]
+            }
+            hydrated, summary = hydrate_audit_report(draft, pdf_dir)
+            self.assertTrue(summary["validation_passed"])
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["verified"], 1)
+            self.assertEqual(summary["failed"], 0)
+            self.assertEqual(summary["skipped_no_pdf"], 1)
+            self.assertEqual(summary["schema_errors"], [])
+            self.assertEqual(summary["honesty_errors"], [])
+            self.assertTrue(hydrated["findings"][0]["quote_verified"])
+            self.assertIn("as close as possible to the device pins", hydrated["findings"][0]["datasheet_verbatim_quote"])
+
+    def test_hydrate_rejects_invalid_status_and_missing_three_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            draft = {
+                "findings": [
+                    {
+                        "task_id": "T_BAD_STATUS",
+                        "status": "WARNING",  # invalid enum!
+                        "datasheet_requirement": "Rule text",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"pin": "1"},
+                    },
+                    {
+                        "task_id": "T_MISSING_COLS",
+                        "status": "PASS",
+                        # missing datasheet_requirement, engineering_baseline, and empty tool_evidence!
+                        "tool_evidence": {},
+                    },
+                ]
+            }
+            _, summary = hydrate_audit_report(draft, Path(td))
+            self.assertFalse(summary["validation_passed"])
+            self.assertFalse(summary["ok"])
+            err_texts = " | ".join(e["error"] for e in summary["schema_errors"])
+            self.assertIn("Invalid status 'WARNING'", err_texts)
+            self.assertIn("datasheet_requirement", err_texts)
+            self.assertIn("engineering_baseline", err_texts)
+            self.assertIn("tool_evidence", err_texts)
+
+    def test_hydrate_blocks_false_baseline_attribution_to_datasheet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_dir = Path(td)
+            _make_sample_pdf(pdf_dir / "TEST_CHIP.pdf")
+
+            draft = {
+                "findings": [
+                    {
+                        "task_id": "U1_FALSE_CLAIM",
+                        "status": "FAIL",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1,
+                        "quote_anchor": "as close as possible",
+                        # Dishonestly claims datasheet specifies 5.0mm!
+                        "datasheet_requirement": "原厂手册规定输出电容距离必须在 5.0mm 以内。",
+                        "engineering_baseline": {"limit_mm": 5.0},
+                        "tool_evidence": {"distance_mm": 8.2},
+                        "reasoning": "The datasheet requires 5.0mm max distance, but measured 8.2mm.",
+                    }
+                ]
+            }
+            _, summary = hydrate_audit_report(draft, pdf_dir)
+            self.assertFalse(summary["validation_passed"])
+            self.assertFalse(summary["ok"])
+            self.assertGreaterEqual(len(summary["honesty_errors"]), 2)
+
+    def test_hydrate_fails_when_anchor_not_in_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_dir = Path(td)
+            _make_sample_pdf(pdf_dir / "TEST_CHIP.pdf")
+
+            draft = {
+                "findings": [
+                    {
+                        "task_id": "U1_FAKE_QUOTE",
+                        "status": "FAIL",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1,
+                        "quote_anchor": "hallucinated sentence that does not exist",
+                        "datasheet_requirement": "Place capacitor close.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"distance_mm": 8.2},
+                    }
+                ]
+            }
+            hydrated, summary = hydrate_audit_report(draft, pdf_dir)
+            self.assertFalse(summary["validation_passed"])
+            self.assertEqual(summary["failed"], 1)
+            self.assertFalse(hydrated["findings"][0]["quote_verified"])
+
+
+if __name__ == "__main__":
+    unittest.main()
