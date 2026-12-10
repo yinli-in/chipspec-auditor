@@ -35,6 +35,18 @@ def _rect_overlaps(
     return not (ax2 < bx1 or ax1 > bx2 or ay2 < by1 or ay1 > by2)
 
 
+# EasyEDA Pro layer 12 = Multi-Layer (applies across all copper layers: Top=1, Bottom=2, Inner=15..46)
+MULTI_LAYER_ID = 12
+
+
+def _layer_matches(item_layer: int | None, target_layers: set[int]) -> bool:
+    if item_layer is None:
+        return False
+    if MULTI_LAYER_ID in target_layers:
+        return item_layer in (1, 2, MULTI_LAYER_ID) or (15 <= item_layer <= 46)
+    return item_layer in target_layers
+
+
 def inspect_region_keepout(
     snapshot: ProjectSnapshot,
     x1_mil: float,
@@ -44,11 +56,21 @@ def inspect_region_keepout(
     layers: list[int],
     zone_id: str = "custom_region",
     description: str = "",
+    prohibit_types: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Zero-hallucination physical scan of traces, vias, copper pours, and component pads inside a PCB keepout region."""
+    """
+    Zero-hallucination physical scan of traces, vias, copper pours, and component pads inside a PCB keepout region.
+    Automatically expands EasyEDA Multi-Layer (layer=12) across all copper layers and respects `prohibit_types`
+    when specified (so copper-only keepouts do not falsely flag traces/vias, and multi-layer antenna keepouts are never missed).
+    """
     rx1, rx2 = min(x1_mil, x2_mil), max(x1_mil, x2_mil)
     ry1, ry2 = min(y1_mil, y2_mil), max(y1_mil, y2_mil)
     layer_set = set(layers)
+    ptypes = {str(p).upper() for p in (prohibit_types or []) if str(p).strip()}
+
+    check_traces = (not ptypes) or bool(ptypes & {"TRACK", "TRACE", "ROUTING", "LINE", "ALL"})
+    check_vias = (not ptypes) or bool(ptypes & {"VIA", "TRACK", "ROUTING", "ALL"})
+    check_pours = (not ptypes) or bool(ptypes & {"COPPER", "POUR", "FILL", "PLANE", "ALL"})
 
     intruding_lines = [
         {
@@ -60,7 +82,9 @@ def inspect_region_keepout(
             "width_mil": t.width_mil,
         }
         for t in snapshot.traces
-        if t.layer in layer_set and _seg_intersects_rect(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, rx1, ry1, rx2, ry2)
+        if check_traces
+        and _layer_matches(t.layer, layer_set)
+        and _seg_intersects_rect(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, rx1, ry1, rx2, ry2)
     ]
 
     intruding_vias = [
@@ -71,27 +95,32 @@ def inspect_region_keepout(
             "via_diameter_mil": v.via_diameter_mil,
         }
         for v in snapshot.vias
-        if (rx1 - v.via_diameter_mil / 2.0 <= v.center_x_mil <= rx2 + v.via_diameter_mil / 2.0)
+        if check_vias
+        and (rx1 - v.via_diameter_mil / 2.0 <= v.center_x_mil <= rx2 + v.via_diameter_mil / 2.0)
         and (ry1 - v.via_diameter_mil / 2.0 <= v.center_y_mil <= ry2 + v.via_diameter_mil / 2.0)
     ]
 
-    intruding_pours = [
-        {
-            "id": pr.pour_id,
-            "net": pr.net,
-            "layer": pr.layer,
-            "bbox_mil": [pr.x1_mil, pr.y1_mil, pr.x2_mil, pr.y2_mil],
-        }
-        for pr in snapshot.pours
-        if pr.layer in layer_set and _rect_overlaps(pr.x1_mil, pr.y1_mil, pr.x2_mil, pr.y2_mil, rx1, ry1, rx2, ry2)
-    ]
+    zone_area = max((rx2 - rx1) * (ry2 - ry1), 1.0)
+    intruding_pours = []
+    if check_pours:
+        for pr in snapshot.pours:
+            if _layer_matches(pr.layer, layer_set) and _rect_overlaps(pr.x1_mil, pr.y1_mil, pr.x2_mil, pr.y2_mil, rx1, ry1, rx2, ry2):
+                pour_area = max((pr.x2_mil - pr.x1_mil) * (pr.y2_mil - pr.y1_mil), 1.0)
+                is_board_outline = (snapshot.mode != "json_snapshot") and (pour_area > zone_area * 4.0)
+                intruding_pours.append({
+                    "id": pr.pour_id,
+                    "net": pr.net,
+                    "layer": pr.layer,
+                    "bbox_mil": [pr.x1_mil, pr.y1_mil, pr.x2_mil, pr.y2_mil],
+                    "is_outer_pour_boundary_only": is_board_outline,
+                })
 
     pads_in_region = []
     for c in snapshot.components:
         for pnum, pad in c.pads.items():
             if pad.x_mil is None or pad.y_mil is None:
                 continue
-            if (pad.layer in layer_set) and (rx1 <= pad.x_mil <= rx2) and (ry1 <= pad.y_mil <= ry2):
+            if _layer_matches(pad.layer, layer_set) and (rx1 <= pad.x_mil <= rx2) and (ry1 <= pad.y_mil <= ry2):
                 pads_in_region.append({
                     "designator": c.designator,
                     "kind": c.kind,
@@ -104,6 +133,8 @@ def inspect_region_keepout(
         "zone_id": zone_id,
         "description": description,
         "layers": sorted(layer_set),
+        "multi_layer_expanded": MULTI_LAYER_ID in layer_set,
+        "prohibit_types": sorted(ptypes),
         "region_mil": [rx1, ry1, rx2, ry2],
         "intruding_lines": intruding_lines,
         "intruding_vias": intruding_vias,
@@ -116,7 +147,7 @@ def inspect_all_keepout_zones(snapshot: ProjectSnapshot) -> list[dict[str, Any]]
     return [
         inspect_region_keepout(
             snapshot, z.x1_mil, z.y1_mil, z.x2_mil, z.y2_mil, [z.layer],
-            zone_id=z.zone_id, description=z.description,
+            zone_id=z.zone_id, description=z.description, prohibit_types=z.prohibit_types,
         )
         for z in snapshot.keepout_zones
     ]

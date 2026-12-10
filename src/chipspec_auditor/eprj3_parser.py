@@ -42,6 +42,11 @@ def _parse_e2_stream(file_path: Path) -> list[dict[str, Any]]:
 
 def _resolve_project_dir(project_path: Path) -> tuple[Path, str]:
     p = project_path.resolve()
+    if p.is_file() and p.suffix.lower() in (".epro", ".epro2"):
+        raise ValueError(
+            f"Archive format '{p.suffix}' is a packaged EasyEDA Pro archive rather than an unpacked .eprj3 folder. "
+            "Open it in JLCEDA Pro v4.1+ and save/export as an .eprj3 folder project first."
+        )
     if p.is_file() and p.suffix.lower() == ".eprj3":
         return p.parent, p.stem
     if p.is_dir():
@@ -60,27 +65,59 @@ def _extract_value_raw(dev_attrs: dict[str, Any], comp_attrs: dict[str, Any]) ->
     return None
 
 
-def _infer_component_kind(designator: str, pad_count: int, dev_attrs: dict[str, Any]) -> str:
+_CONN_DESIGNATOR_RE = re.compile(
+    r"^(?:USB|CN|CON|CONN|J|P|H|SATA|DIMM|HDMI|DP|VGA|RJ|LAN|AUDIO|FAUDIO|DEBUG|DBG|FPC|SIM|SD|TF|BAT|PWR|DC|JACK)\d*",
+    re.I,
+)
+_MECH_CONN_ONLY_KEYWORDS = (
+    "pinheader", "pin2x", "pin1x", "phonejack", "ddr4", "ddr3", "dimm",
+    "rj45", "wafer", "jst-", "xh2.54", "ph2.0", "header 2x", "header_2",
+)
+_CONN_META_KEYWORDS = (
+    *_MECH_CONN_ONLY_KEYWORDS,
+    "header", "socket", "jack", "connector", "sata", "type-c", "hdmi", "fpc", "terminal",
+)
+_DISCRETE_DESIGNATOR_RE = re.compile(r"^(?:Q|VT|MOS|D|TVS|ESD|DZ|SW|KEY|BTN|S|FB|TP|MH|M|F|PTC|NTC|BZ|SPK|ANT)\d*", re.I)
+_IC_DESIGNATOR_RE = re.compile(r"^(?:U|IC|AU|SU|PU|DU|MCU|CPU|SOC)\d+", re.I)
+
+
+def _infer_component_kind(
+    designator: str,
+    pad_count: int,
+    dev_attrs: dict[str, Any],
+    *,
+    mfr_part: str = "",
+    footprint_name: str = "",
+) -> str:
     d = designator.strip().upper()
-    if d.startswith(("USB", "CN", "J", "P", "H")):
-        return "CONN"
-    if d.startswith(("U", "IC")):
-        return "IC"
-    if d.startswith("C") and not d.startswith(("CN", "CG")):
+    part_fp_blob = f"{mfr_part} {footprint_name}".lower()
+    meta_blob = f"{part_fp_blob} {dev_attrs.get('LCSC Part Name', '')}".lower()
+
+    if d.startswith("C") and not d.startswith(("CN", "CON", "CG", "CPU")):
         return "CAP"
-    if d.startswith("R") and not d.startswith("RN"):
+    if d.startswith("R") and not d.startswith(("RN", "RJ")):
         return "RES"
-    if d.startswith("L") and not d.startswith("LED"):
+    if d.startswith("L") and not d.startswith(("LED", "LAN")):
         return "IND"
     if d.startswith("LED"):
         return "LED"
     if d.startswith(("X", "Y")):
         return "XTAL"
+    if _CONN_DESIGNATOR_RE.match(d):
+        return "CONN"
+    if _IC_DESIGNATOR_RE.match(d):
+        if any(kw in part_fp_blob for kw in _MECH_CONN_ONLY_KEYWORDS):
+            return "CONN"
+        return "IC"
+    if any(kw in meta_blob for kw in _CONN_META_KEYWORDS):
+        return "CONN"
+    if _DISCRETE_DESIGNATOR_RE.match(d):
+        return "OTHER"
     if dev_attrs.get("Capacitance"):
         return "CAP"
     if dev_attrs.get("Resistance"):
         return "RES"
-    if pad_count >= 5:
+    if pad_count >= 8:
         return "IC"
     return "OTHER"
 
@@ -455,11 +492,17 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                     )
 
     for cid, cp in raw_comps.items():
-        attrs = comp_attrs.get(cid, {})
+        # Merge inline cp["attrs"] (used by some converted/multi-sheet .epcb2 boards) with top-level ATTR records
+        inline_attrs = cp.get("attrs") if isinstance(cp.get("attrs"), dict) else {}
+        attrs = {str(k): str(v) for k, v in inline_attrs.items() if v is not None}
+        attrs.update(comp_attrs.get(cid, {}))
+
         des = attrs.get("Designator", cid)
         dev_meta = devices.get(attrs.get("Device", ""), {})
         dev_attrs = dev_meta.get("attributes", {}) if isinstance(dev_meta, dict) else {}
-        fp_info = footprints.get(attrs.get("Footprint", ""), {})
+        # Footprint UUID can live on COMPONENT ATTR *or* on DEVICE.attributes.Footprint (verified on H610-eprj3!)
+        fp_uuid = attrs.get("Footprint") or dev_attrs.get("Footprint") or ""
+        fp_info = footprints.get(fp_uuid, {})
 
         # Resolve merged symbol pin map from schematic (.esch2) + PCB (.epcb2)
         sym_pin_map: dict[str, str] = {}
@@ -512,7 +555,10 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
 
         lcsc_c = dev_attrs.get("Supplier Part") or None
         mfr = dev_attrs.get("Manufacturer Part") or dev_meta.get("title") or None
-        kind = _infer_component_kind(des, len(c_pads), dev_attrs)
+        fp_title = fp_info.get("title") or dev_attrs.get("Supplier Footprint") or attrs.get("PCB Footprint") or None
+        kind = _infer_component_kind(
+            des, len(c_pads), dev_attrs, mfr_part=str(mfr or ""), footprint_name=str(fp_title or "")
+        )
         pdf_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", mfr or lcsc_c or des) if kind == "IC" else None
 
         snapshot.components.append(
@@ -522,7 +568,7 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 kind=kind,
                 lcsc_part=lcsc_c,
                 manufacturer_part=mfr,
-                footprint_name=fp_info.get("title") or None,
+                footprint_name=fp_title,
                 value_raw=_extract_value_raw(dev_attrs, attrs),
                 datasheet_url=dev_attrs.get("Datasheet") or None,
                 pdf_id=pdf_id,

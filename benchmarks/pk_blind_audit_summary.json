@@ -35,7 +35,7 @@
       "notes": "Matched flagship Codex 100% across all 3 runs (cross-vendor 6-run Jaccard = 1.000)."
     },
     {
-      "group": "New Toolbox Fixed-Checklist — Codex gpt-6-sol (3 independent runs)",
+      "group": "New Toolbox Fixed-Checklist — OpenAI Codex CLI (3 independent runs)",
       "mode": "fixed_10_item_checklist",
       "runs": 3,
       "true_faults_detected": "5/5 (all 3 runs)",
@@ -76,7 +76,7 @@
       "notes": "All release gates cleared: 5/5 faults, 0/3 trap FP, 12 tool calls, 1.000 Jaccard, 100% verbatim PDF backfill."
     },
     {
-      "group": "Zero-Checklist Blind Round 2 — Codex gpt-6-sol (1 independent cross-vendor run)",
+      "group": "Zero-Checklist Blind Round 2 — OpenAI Codex CLI (1 independent cross-vendor run)",
       "mode": "blind_discovery_v2_batched_dedup_baseline",
       "runs": 1,
       "true_faults_detected": "4/5",

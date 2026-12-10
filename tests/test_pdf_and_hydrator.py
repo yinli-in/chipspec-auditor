@@ -233,6 +233,31 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             self.assertEqual(summary["failed"], 1)
             self.assertFalse(hydrated["findings"][0]["quote_verified"])
 
+    def test_bookmarkless_and_scanned_pdf_degradation_index(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Bookmark-less text PDF (like real SHT30 / TP4056 / RT8237 PDFs) -> fallback keyword page index
+            no_toc_pdf = Path(td) / "NO_TOC.pdf"
+            with pymupdf.open() as doc:
+                p1 = doc.new_page()
+                p1.insert_text((54, 60), "Cover page summary only.")
+                p2 = doc.new_page()
+                p2.insert_text((54, 60), "Pin Configuration and Layout Guidelines: place bypass capacitor close to power supply.")
+                doc.save(no_toc_pdf)
+            idx = compact_pdf_toc_index(no_toc_pdf, "NO_TOC")
+            self.assertEqual(idx["toc_matches"], [])
+            self.assertIn("toc_fallback_keyword_pages", idx)
+            self.assertEqual(idx["toc_fallback_keyword_pages"][0]["page"], 2)
+
+            # 2. Scanned / empty-text PDF -> explicit warning + check_pdf_text_quality returns False
+            scanned_pdf = Path(td) / "SCANNED.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page()
+                doc.save(scanned_pdf)
+            q = check_pdf_text_quality(scanned_pdf)
+            self.assertFalse(q["is_usable_text_pdf"])
+            idx2 = compact_pdf_toc_index(scanned_pdf, "SCANNED")
+            self.assertEqual(idx2.get("warning"), "SCANNED_OR_NO_EXTRACTABLE_TEXT_PDF")
+
 
 if __name__ == "__main__":
     unittest.main()

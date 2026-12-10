@@ -262,6 +262,120 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
                     ["U1_PIN1_IN_DECOUPLING", "U1_PIN3_EN_CTRL", "U1_PIN4_OUT_DECOUPLING"],
                 )
 
+    def test_stress_regressions_device_footprint_dcdc_nonstandard_pins_and_kind_filters(self) -> None:
+        # 1. Regression: Footprint UUID stored on DEVICE.attributes.Footprint (missing from COMPONENT ATTR, e.g. H610 U15/U45)
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "dev_fp_proj"
+            (proj_dir / "pcb").mkdir(parents=True)
+            eprj = proj_dir / "dev_fp_proj.eprj3"
+            eprj.write_text("{}", encoding="utf-8")
+            epcb_lines = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"DEVICE","uuid":"dev1"}|',
+                '{"type":"META","ticket":2}||{"title":"CH340N","attributes":{"Manufacturer Part":"CH340N","LCSC Part Name":"USB转串口芯片","Footprint":"fp1"}}|',
+                '{"type":"DOCHEAD","ticket":3}||{"docType":"FOOTPRINT","uuid":"fp1"}|',
+                '{"type":"META","ticket":4}||{"title":"SOP-8"}|',
+                '{"type":"PAD","ticket":5,"id":"p1"}||{"num":"5","centerX":10,"centerY":20,"layerId":1}|',
+                '{"type":"DOCHEAD","ticket":6}||{"docType":"SYMBOL","uuid":"sym1"}|',
+                '{"type":"META","ticket":7}||{"title":"CH340N"}|',
+                '{"type":"PIN","ticket":8,"id":"sp1"}||{}|',
+                '{"type":"ATTR","ticket":9,"id":"sa1"}||{"parentId":"sp1","key":"Pin Number","value":"5"}|',
+                '{"type":"ATTR","ticket":10,"id":"sa2"}||{"parentId":"sp1","key":"Pin Name","value":"VCC"}|',
+                '{"type":"DOCHEAD","ticket":11}||{"docType":"PCB","uuid":"pcb1"}|',
+                '{"type":"COMPONENT","ticket":12,"id":"c_u4"}||{"x":100,"y":200,"angle":0,"layerId":1}|',
+                '{"type":"ATTR","ticket":13,"id":"ca1"}||{"parentId":"c_u4","key":"Designator","value":"U4"}|',
+                '{"type":"ATTR","ticket":14,"id":"ca2"}||{"parentId":"c_u4","key":"Device","value":"dev1"}|',
+                '{"type":"PAD_NET","ticket":15,"id":"[\\"PAD_NET\\",\\"c_u4\\",\\"5\\"]"}||{"padNet":"+3.3VA"}|',
+                # Add a 10-pin header DEBUG1 and 6-pin ESD array Q14 -> must NOT be classified as IC
+                '{"type":"COMPONENT","ticket":16,"id":"c_dbg"}||{"x":0,"y":0,"angle":0,"layerId":1}|',
+                '{"type":"ATTR","ticket":17,"id":"ca3"}||{"parentId":"c_dbg","key":"Designator","value":"DEBUG1"}|',
+                '{"type":"COMPONENT","ticket":18,"id":"c_q14"}||{"x":0,"y":0,"angle":0,"layerId":1}|',
+                '{"type":"ATTR","ticket":19,"id":"ca4"}||{"parentId":"c_q14","key":"Designator","value":"Q14"}|',
+            ]
+            (proj_dir / "pcb" / "pcb1.epcb2").write_text("\n".join(epcb_lines) + "\n", encoding="utf-8")
+            snap = parse_eprj3_offline(eprj)
+            u4 = next(c for c in snap.components if c.designator == "U4")
+            self.assertEqual(u4.kind, "IC")  # "USB转串口" in LCSC Part Name must NOT turn U4 into CONN
+            self.assertEqual(u4.footprint_name, "SOP-8")
+            self.assertEqual(u4.pads["5"].x_mil, 110.0)
+            self.assertEqual(next(c for c in snap.components if c.designator == "DEBUG1").kind, "CONN")
+            self.assertEqual(next(c for c in snap.components if c.designator == "Q14").kind, "OTHER")
+
+            # Actionable error on packaged .epro / .epro2 archives
+            fake_epro = Path(td) / "demo.epro"
+            fake_epro.write_text("zip", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_eprj3_offline(fake_epro)
+
+        # 2. Regression: DC-DC Buck (FB, PHASE, BOOT, VCC on auto-net) + ESP32 3V3 + SHT30 nRESET + +3.3VA / SYS nets
+        u_buck = ComponentInfo(
+            "u15", "U15", manufacturer_part="RT8237EZQW", kind="IC",
+            pads={
+                "3": PadInfo("3", "EN_SIG", 0, 0, 1, "cli_rotated", symbol_name="EN"),
+                "4": PadInfo("4", "FB_NET", 0, 20, 1, "cli_rotated", symbol_name="FB"),
+                "7": PadInfo("7", "$29N1352", 0, 40, 1, "cli_rotated", symbol_name="VCC"),
+                "8": PadInfo("8", "SW_NODE", 0, 60, 1, "cli_rotated", symbol_name="PHASE"),
+                "10": PadInfo("10", "BST_NET", 0, 80, 1, "cli_rotated", symbol_name="BOOT"),
+            },
+        )
+        c_vcc = _cap("C_VCC", "1uF", "$29N1352", "GND", 30.0, 40.0)
+        u_esp = ComponentInfo(
+            "u1", "U1", manufacturer_part="ESP32-WROOM-32E", kind="IC",
+            pads={
+                "2": PadInfo("2", "3V3", 300, 0, 1, "cli_rotated", symbol_name="3V3"),
+                "3": PadInfo("3", "SYS", 300, 20, 1, "cli_rotated", symbol_name="VIN"),
+                "6": PadInfo("6", "+3.3VA", 300, 40, 1, "cli_rotated", symbol_name="nRESET"),
+                "7": PadInfo("7", "+3.3VA", 300, 60, 1, "cli_rotated", symbol_name="AVDD10"),
+            },
+        )
+        snap2 = ProjectSnapshot("stress_reg", "/tmp/s.json", "json_snapshot", [u_buck, c_vcc, u_esp])
+        disc2 = discover_board(snap2)
+        u15_tids = set(next(x["discovered_task_ids"] for x in disc2["ics"] if x["designator"] == "U15"))
+        self.assertIn("U15_PIN4_FB_DCDC_FEEDBACK", u15_tids)
+        self.assertIn("U15_PIN8_PHASE_DCDC_SWITCH", u15_tids)
+        self.assertIn("U15_PIN10_BOOT_DCDC_BOOTSTRAP", u15_tids)
+        self.assertIn("U15_PIN7_VCC_DECOUPLING", u15_tids)
+
+        u1_tids = set(next(x["discovered_task_ids"] for x in disc2["ics"] if x["designator"] == "U1"))
+        self.assertIn("U1_PIN2_3V3_DECOUPLING", u1_tids)
+        self.assertIn("U1_PIN3_VIN_DECOUPLING", u1_tids)
+        self.assertIn("U1_PIN6_nRESET_CTRL", u1_tids)
+        self.assertIn("U1_PIN7_AVDD10_DECOUPLING", u1_tids)
+
+        # Regression: nRESET tied directly to power rail (+3.3VA) must NOT falsely apply reset_cap_max_mm to distant rail caps
+        ctx2 = inspect_ic_context(snap2, ["U1"])
+        u1_nreset = next(t for t in ctx2["ics"][0]["discovered_tasks"] if t["task_id"] == "U1_PIN6_nRESET_CTRL")
+        self.assertNotIn("layout_baseline", u1_nreset)
+
+    def test_keepout_multilayer_12_expansion_and_prohibit_type_filtering(self) -> None:
+        snap = ProjectSnapshot(
+            project_name="ml_keepout",
+            project_path="/tmp/ml.json",
+            mode="json_snapshot",
+            traces=[
+                TraceSegment("t_top", "SPI_CLK", 1, 50.0, 150.0, 250.0, 150.0, 6.0),
+                TraceSegment("t_bot", "UART_TX", 2, 50.0, 160.0, 250.0, 160.0, 6.0),
+            ],
+            vias=[ViaInfo("v1", "SPI_CLK", 150.0, 150.0, 20.0, 10.0)],
+            pours=[PourInfo("p1", "GND", 1, 100.0, 100.0, 200.0, 200.0)],
+        )
+        # Multi-layer (12) antenna keepout prohibiting TRACK & COPPER catches BOTH top and bottom traces + pour
+        res_ml = inspect_region_keepout(
+            snap, 100.0, 100.0, 200.0, 200.0, [12],
+            zone_id="ANT_KO", prohibit_types=["TRACK", "COPPER"],
+        )
+        self.assertTrue(res_ml["multi_layer_expanded"])
+        self.assertEqual(sorted(t["id"] for t in res_ml["intruding_lines"]), ["t_bot", "t_top"])
+        self.assertEqual(len(res_ml["intruding_pours"]), 1)
+
+        # COPPER-only keepout must NOT falsely flag traces or vias
+        res_copper_only = inspect_region_keepout(
+            snap, 100.0, 100.0, 200.0, 200.0, [1],
+            zone_id="COPPER_ONLY_KO", prohibit_types=["COPPER"],
+        )
+        self.assertEqual(res_copper_only["intruding_lines"], [])
+        self.assertEqual(res_copper_only["intruding_vias"], [])
+        self.assertEqual(len(res_copper_only["intruding_pours"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,16 +12,29 @@ from .pdf_tools import compact_pdf_toc_index
 from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf
 
 # Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
-POWER_PIN_RE = re.compile(r"^(?:V?IN\d*|V?OUT\d*|VCC\d*|VDD[A-Z0-9_]*|VBAT|VBUS|V3|AVDD|DVDD|PVDD|VREF\+?)$", re.I)
-POWER_OUT_PIN_RE = re.compile(r"^(?:V?OUT\d*|SW\d*)$", re.I)
-GND_PIN_RE = re.compile(r"^(?:GND\d*|VSS[A-Z0-9_]*|AGND|DGND|PGND|AVSS|DVSS|EP|PAD)$", re.I)
+POWER_PIN_RE = re.compile(
+    r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|VCC[A-Z0-9_-]*|"
+    r"VDD[A-Z0-9_-]*|AVDD[A-Z0-9_-]*|DVDD[A-Z0-9_-]*|"
+    r"PVDD[A-Z0-9_-]*|VBAT\d*|VBUS\d*|V3|VREF\+?|\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
+    re.I,
+)
+POWER_OUT_PIN_RE = re.compile(r"^(?:V?OUT\d*|SW\d*|LX\d*|PHASE\d*)$", re.I)
+GND_PIN_RE = re.compile(r"^(?:GND(?:[_-][A-Z0-9]+|\d*)|VSS[A-Z0-9_-]*|AGND\d*|DGND\d*|PGND\d*|AVSS\d*|DVSS\d*|EP|PAD)$", re.I)
 NC_PIN_RE = re.compile(r"^(?:NC\d*|N/C|DNC)$", re.I)
-RESET_BOOT_PIN_RE = re.compile(r"(?:^NRST$|^RESET$|^RST#?$|^EN$|^SHDN#?$|BOOT\d*$)", re.I)
-RESET_ONLY_RE = re.compile(r"(?:^NRST$|^RESET$|^RST#?$)", re.I)
-ENABLE_ONLY_RE = re.compile(r"(?:^EN$|^SHDN#?$)", re.I)
+RESET_ONLY_RE = re.compile(r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^LRESET#?$|^PERSTB$)", re.I)
+ENABLE_ONLY_RE = re.compile(r"(?:^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$)", re.I)
+MCU_BOOT_PIN_RE = re.compile(r"(?:BOOT\d+$)", re.I)
+RESET_BOOT_PIN_RE = re.compile(
+    r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^LRESET#?$|^PERSTB$|"
+    r"^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|BOOT\d+$)",
+    re.I,
+)
+DCDC_FB_PIN_RE = re.compile(r"^(?:V?FB\d*|COMP\d*)$", re.I)
+DCDC_SW_PIN_RE = re.compile(r"^(?:SW\d*|LX\d*|PHASE\d*)$", re.I)
+DCDC_BOOT_PIN_RE = re.compile(r"^(?:BST\d*|BOOT\d*)$", re.I)
 SIGNAL_OUT_PIN_RE = re.compile(r"(?:^\d*OUT\d*$|OUT\d*$|_OUT$)", re.I)
 ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
-CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XIN|XOUT)", re.I)
+CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XIN|XOUT|CLK)", re.I)
 
 
 def _matches_pin_tokens(sname: str, pattern: re.Pattern[str]) -> bool:
@@ -47,7 +60,13 @@ def _is_power_rail_net(net: str) -> bool:
     n = (net or "").strip().upper()
     if not n or is_gnd_net(n):
         return False
-    return bool(re.match(r"^(?:\+?\d+V\d*|VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF)", n))
+    return bool(
+        re.match(
+            r"^(?:\+?V?\d+(?:\.\d+)?V[A-Z0-9_]*|\+?\d+V\d+[A-Z0-9_]*|P\d+(?:\.\d+)?V[A-Z0-9_]*|"
+            r"VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF|VSYS|SYS(?:_PWR|_V\w*)?|AVDD|DVDD|PVDD)",
+            n,
+        )
+    )
 
 
 def get_net_2hop_subgraph(
@@ -203,24 +222,63 @@ def discover_ic_tasks(
     tasks: list[dict[str, Any]] = []
     floating_analog: list[str] = []
 
+    # Detect generically whether this IC is a switching DC-DC regulator (has SW/LX/PHASE or FB pin)
+    ic_sym_names = {(p.symbol_name or "").strip().upper() for p in ic.pads.values() if p.symbol_name}
+    is_switching_reg = any(DCDC_SW_PIN_RE.match(s) or DCDC_FB_PIN_RE.match(s) for s in ic_sym_names)
+
     for pnum, pad in ic.pads.items():
         sname = (pad.symbol_name or "").strip()
         net = pad.net.strip()
         if not sname or NC_PIN_RE.match(sname) or _matches_pin_tokens(sname, GND_PIN_RE):
             continue
 
-        if _matches_pin_tokens(sname, POWER_PIN_RE) and _is_power_rail_net(net):
-            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil)
+        # DC-DC switching regulator specific universal roles (FB divider, SW/PHASE inductor, BST/BOOT bootstrap cap)
+        if is_switching_reg and DCDC_FB_PIN_RE.match(sname) and net:
             tasks.append({
-                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
-                "category": "power_decoupling",
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_FEEDBACK",
+                "category": "dcdc_feedback",
                 "pin": pnum,
                 "symbol": sname,
                 "net": net,
-                "caps_to_gnd": caps,
-                "layout_baseline": evaluate_power_cap_baseline(caps, b),
+                "net_2hop": get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator),
             })
             continue
+
+        if is_switching_reg and DCDC_SW_PIN_RE.match(sname) and net:
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_SWITCH",
+                "category": "dcdc_switch_node",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "net_2hop": get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator),
+            })
+            continue
+
+        if is_switching_reg and DCDC_BOOT_PIN_RE.match(sname):
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_BOOTSTRAP",
+                "category": "dcdc_bootstrap",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "net_2hop": get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}},
+            })
+            continue
+
+        if _matches_pin_tokens(sname, POWER_PIN_RE) and net and not is_gnd_net(net):
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil)
+            if _is_power_rail_net(net) or caps:
+                tasks.append({
+                    "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
+                    "category": "power_decoupling",
+                    "pin": pnum,
+                    "symbol": sname,
+                    "net": net,
+                    "caps_to_gnd": caps,
+                    "layout_baseline": evaluate_power_cap_baseline(caps, b),
+                })
+                continue
 
         if RESET_BOOT_PIN_RE.search(sname):
             caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil) if net else []
@@ -234,7 +292,7 @@ def discover_ic_tasks(
                 "caps_to_gnd": caps,
                 "net_2hop": sub,
             }
-            if RESET_ONLY_RE.search(sname) and caps and caps[0]["distance_mm"] is not None:
+            if RESET_ONLY_RE.search(sname) and caps and caps[0]["distance_mm"] is not None and not _is_power_rail_net(net):
                 nearest = caps[0]
                 if nearest["distance_mm"] > b.reset_cap_max_mm:
                     entry["layout_baseline"] = {

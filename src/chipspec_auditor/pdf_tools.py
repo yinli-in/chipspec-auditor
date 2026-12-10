@@ -104,21 +104,44 @@ def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[st
 
 
 def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
-    """Return a compact, deduplicated TOC keyword index without dumping full pages into context."""
+    """
+    Return a compact, deduplicated TOC keyword index without dumping full pages into context.
+    When a real manufacturer PDF lacks embedded TOC bookmarks (common in Chinese/older datasheets),
+    automatically falls back to a lightweight per-page keyword index so the auditor can still jump
+    straight to pinout / layout / decoupling pages, and flags scanned/unextractable PDFs clearly.
+    """
     pymupdf = _require_pymupdf()
     with pymupdf.open(pdf_path) as doc:
         total_pages = len(doc)
         toc = doc.get_toc()
-    toc_hits = [
-        {"title": sanitize_pdf_text(title), "page": page}
-        for _, title, page in toc
-        if any(k in title.lower() for k in AUTO_KEYWORDS)
-    ]
-    return {
+        toc_hits = [
+            {"title": sanitize_pdf_text(title), "page": page}
+            for _, title, page in toc
+            if any(k in title.lower() for k in AUTO_KEYWORDS)
+        ]
+        fallback_pages: list[dict[str, Any]] = []
+        raw_chars_sampled = 0
+        if not toc_hits:
+            for idx in range(total_pages):
+                txt = sanitize_pdf_text(doc[idx].get_text())
+                if idx < 10:
+                    raw_chars_sampled += len(txt)
+                low = txt.lower()
+                matched_kws = [k for k in AUTO_KEYWORDS if k in low]
+                if matched_kws:
+                    fallback_pages.append({"page": idx + 1, "keywords": matched_kws[:5]})
+            fallback_pages.sort(key=lambda x: (-len(x["keywords"]), x["page"]))
+
+    result: dict[str, Any] = {
         "pdf_id": pdf_id,
         "total_pages": total_pages,
         "toc_matches": toc_hits[:20],
     }
+    if not toc_hits:
+        result["toc_fallback_keyword_pages"] = fallback_pages[:10]
+        if raw_chars_sampled < 200 and not fallback_pages:
+            result["warning"] = "SCANNED_OR_NO_EXTRACTABLE_TEXT_PDF"
+    return result
 
 
 def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5) -> dict[str, Any]:
