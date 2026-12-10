@@ -264,7 +264,7 @@ def _handle_search_pdf_pages(args: dict[str, Any]) -> dict[str, Any]:
     pdf_path = Path(args["pdf_dir"]) / f"{args['pdf_id']}.pdf"
     if not pdf_path.exists():
         return {"ok": False, "error": f"PDF not found: {pdf_path}"}
-    return search_pdf_pages(pdf_path, str(args["pdf_id"]), str(args["query"]), max_hits=int(args.get("max_hits", 5)))
+    return search_pdf_pages(pdf_path, str(args["pdf_id"]), str(args["query"]), max_hits=int(args.get("max_hits", 10)))
 
 
 def _handle_read_pdf_pages(args: dict[str, Any]) -> dict[str, Any]:

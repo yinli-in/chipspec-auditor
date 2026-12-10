@@ -104,6 +104,8 @@ class KeepoutZone:
     y2_mil: float
     description: str = ""
     prohibit_types: list[str] = field(default_factory=list)
+    circle_center_mil: tuple[float, float] | None = None
+    circle_radius_mil: float | None = None
 
 
 @dataclass

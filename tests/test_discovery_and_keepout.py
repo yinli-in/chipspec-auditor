@@ -425,6 +425,135 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
         self.assertFalse(ko["has_hard_intrusion"])
         self.assertTrue(ko["intruding_pours"][0]["is_outer_pour_boundary_only"])
 
+    def test_round4_usbc_cc_industrial_can_rs485_motor_ce_isolated_gnd_and_qr_filter(self) -> None:
+        from chipspec_auditor.eprj3_parser import _infer_component_kind
+
+        # 1. 0-pad silkscreen QR graphic (like 'U6 嘉立创二维码5x5') must NEVER be classified as IC
+        self.assertEqual(_infer_component_kind("U6", 0, {}, mfr_part="嘉立创二维码5x5"), "OTHER")
+
+        # 2. USB-C CC1/CC2 5.1k valid sink vs shorted CC1==CC2 violation
+        j_ok = ComponentInfo(
+            "j1", "J1", kind="CONN", manufacturer_part="TYPE-C-16P",
+            pads={
+                "A5": PadInfo("A5", "CC1", 0, 0, 1, "cli_rotated", symbol_name="CC1"),
+                "B5": PadInfo("B5", "CC2", 0, 20, 1, "cli_rotated", symbol_name="CC2"),
+            },
+        )
+        r1 = ComponentInfo("r1", "R1", value_raw="5.1kΩ", kind="RES", pads={"1": PadInfo("1", "CC1", 20, 0, 1), "2": PadInfo("2", "GND", 40, 0, 1)})
+        r2 = ComponentInfo("r2", "R2", value_raw="5.1kΩ", kind="RES", pads={"1": PadInfo("1", "CC2", 20, 20, 1), "2": PadInfo("2", "GND", 40, 20, 1)})
+        j_short = ComponentInfo(
+            "j2", "J2", kind="CONN", manufacturer_part="TYPE-C-16P",
+            pads={
+                "A5": PadInfo("A5", "CC_SHARED", 100, 0, 1, "cli_rotated", symbol_name="CC1"),
+                "B5": PadInfo("B5", "CC_SHARED", 100, 20, 1, "cli_rotated", symbol_name="CC2"),
+            },
+        )
+
+        # 3. Industrial CAN transceiver (CANH/CANL + 120-ohm termination) + RS485 transceiver (A/B + RO/DI/DE/RE)
+        u_can = ComponentInfo(
+            "u_can", "U10", kind="IC", manufacturer_part="TJA1050",
+            pads={
+                "3": PadInfo("3", "+5V", 200, 0, 1, "cli_rotated", symbol_name="VCC"),
+                "6": PadInfo("6", "CAN_L_NET", 200, 20, 1, "cli_rotated", symbol_name="CANL"),
+                "7": PadInfo("7", "CAN_H_NET", 200, 40, 1, "cli_rotated", symbol_name="CANH"),
+            },
+        )
+        r_can = ComponentInfo("r_can", "R10", value_raw="120Ω", kind="RES", pads={"1": PadInfo("1", "CAN_H_NET", 220, 40, 1), "2": PadInfo("2", "CAN_L_NET", 220, 20, 1)})
+        u_485 = ComponentInfo(
+            "u_485", "U11", kind="IC", manufacturer_part="MAX485",
+            pads={
+                "1": PadInfo("1", "UART_RX", 300, 0, 1, "cli_rotated", symbol_name="RO"),
+                "3": PadInfo("3", "RS485_DE", 300, 20, 1, "cli_rotated", symbol_name="DE"),
+                "6": PadInfo("6", "BUS_A", 300, 40, 1, "cli_rotated", symbol_name="A"),
+                "7": PadInfo("7", "BUS_B", 300, 60, 1, "cli_rotated", symbol_name="B"),
+            },
+        )
+
+        # 4. Motor driver (VM, NSLEEP) + Battery protection IC with isolated GND net (BAT_N) + LDO CE pin
+        u_drv = ComponentInfo(
+            "u_drv", "U12", kind="IC", manufacturer_part="DRV8833",
+            pads={
+                "1": PadInfo("1", "+12V", 400, 0, 1, "cli_rotated", symbol_name="VM"),
+                "2": PadInfo("2", "SLEEP_CTRL", 400, 20, 1, "cli_rotated", symbol_name="nSLEEP"),
+            },
+        )
+        u_dw01 = ComponentInfo(
+            "u_dw", "U2", kind="IC", manufacturer_part="DW01+G",
+            pads={
+                "5": PadInfo("5", "DW_VDD", 500, 0, 1, "cli_rotated", symbol_name="VCC"),
+                "6": PadInfo("6", "BAT_N", 500, 20, 1, "cli_rotated", symbol_name="GND"),
+            },
+        )
+        c_dw = _cap("C3", "100nF", "DW_VDD", "BAT_N", 550.0, 0.0)
+        u_me = ComponentInfo(
+            "u_me", "U4", kind="IC", manufacturer_part="ME6211",
+            pads={
+                "1": PadInfo("1", "+5V", 600, 0, 1, "cli_rotated", symbol_name="VIN"),
+                "3": PadInfo("3", "+5V", 600, 20, 1, "cli_rotated", symbol_name="CE"),
+                "5": PadInfo("5", "+3V3", 600, 40, 1, "cli_rotated", symbol_name="VOUT"),
+            },
+        )
+
+        snap = ProjectSnapshot("r4_domains", "/tmp/r4.json", "json_snapshot", [j_ok, r1, r2, j_short, u_can, r_can, u_485, u_drv, u_dw01, c_dw, u_me])
+        disc = discover_board(snap)
+        cc_by_id = {u["task_id"]: u["deterministic_cc_flag"] for u in disc["usb_typec_checks"]}
+        self.assertEqual(cc_by_id["J1_USB_TYPEC_CC"], "VALID_DUAL_5K1_SINK")
+        self.assertEqual(cc_by_id["J2_USB_TYPEC_CC"], "CC1_CC2_SHORTED_TOGETHER")
+
+        ctx = inspect_ic_context(snap, ["U10", "U11", "U12", "U2", "U4"])
+        by_ic = {ic["designator"]: {t["task_id"]: t for t in ic["discovered_tasks"]} for ic in ctx["ics"]}
+        self.assertEqual(by_ic["U10"]["U10_CAN_DIFF_BUS"]["termination_resistors_between_pair"][0]["resistance_ohm"], 120.0)
+        self.assertIn("U11_RS485_DIFF_BUS", by_ic["U11"])
+        self.assertIn("U12_PIN1_VM_DECOUPLING", by_ic["U12"])
+        self.assertIn("U12_PIN2_nSLEEP_CTRL", by_ic["U12"])
+        self.assertEqual(by_ic["U2"]["U2_PIN5_VCC_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertIn("U4_PIN3_CE_CTRL", by_ic["U4"])
+
+        # Explicit MISSING_PDF warning in inspect_ic_context when pdf_dir lacks an IC's PDF
+        u_nopdf = ComponentInfo(
+            "id_unopdf", "U99", "HT16K33A", "HT16K33A", "C0000", 0.0, 0.0, 1, "IC",
+            pads={"1": PadInfo("1", "+5V", 0.0, 0.0, 1, "cli_rotated", "VDD")},
+            pdf_id="HT16K33A",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ctx_miss = inspect_ic_context(
+                ProjectSnapshot("miss", "/tmp/m.json", "json_snapshot", [u_nopdf]),
+                ["U99"],
+                pdf_dir=Path(td),
+            )
+            self.assertEqual(ctx_miss["deduplicated_pdf_toc_index"]["HT16K33A"]["warning"], "MISSING_PDF")
+
+        # Circular PROHIBIT keepout (["CIRCLE", cx, cy, r]) uses exact circle distance:
+        # catches true intrusion inside circle, and does NOT falsely flag a 45-deg trace clipping only the AABB corner
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "circ_ko"
+            (proj_dir / "pcb").mkdir(parents=True)
+            eprj = proj_dir / "circ_ko.eprj3"
+            eprj.write_text("{}", encoding="utf-8")
+            epcb = proj_dir / "pcb" / "PCB1.epcb2"
+            epcb.write_text(
+                "\n".join([
+                    '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p1"}|',
+                    '{"type":"REGION","ticket":2,"id":"aaaa1111bbbb"}||{"layerId":1,"prohibitType":["TRACK"],"path":[["CIRCLE",1000,500,28]],"name":"PROHIBIT","regionType":"PROHIBIT"}|',
+                    '{"type":"REGION","ticket":3,"id":"cccc2222dddd"}||{"layerId":2,"prohibitType":["TRACK"],"path":[["CIRCLE",1000,500,28]],"name":"PROHIBIT","regionType":"PROHIBIT"}|',
+                    '{"type":"LINE","ticket":4,"id":"l_in"}||{"netName":"SIG_A","layerId":1,"startX":990,"startY":490,"endX":1010,"endY":510,"width":6}|',
+                    '{"type":"LINE","ticket":5,"id":"l_corner"}||{"netName":"SIG_CORNER","layerId":2,"startX":950,"startY":500,"endX":1000,"endY":550,"width":6}|',
+                ]),
+                encoding="utf-8",
+            )
+            snap_circ = parse_eprj3_offline(eprj)
+            self.assertEqual(len(snap_circ.keepout_zones), 2)
+            z0 = snap_circ.keepout_zones[0]
+            self.assertEqual(z0.zone_id, "PROHIBIT_aaaa1111")
+            self.assertEqual((z0.x1_mil, z0.y1_mil, z0.x2_mil, z0.y2_mil), (972.0, 472.0, 1028.0, 528.0))
+            self.assertEqual(z0.circle_center_mil, (1000.0, 500.0))
+            self.assertEqual(z0.circle_radius_mil, 28.0)
+            disc_circ = discover_board(snap_circ)
+            ko_by_id = {k["zone_id"]: k for k in disc_circ["keepout_audits"]}
+            self.assertTrue(ko_by_id["PROHIBIT_aaaa1111"]["has_hard_intrusion"])
+            # 45-deg trace (950,500)->(1000,550) clips the square AABB corner at (975,525) but stays 35.35mil > (28+3)mil outside the circle
+            self.assertFalse(ko_by_id["PROHIBIT_cccc2222"]["has_hard_intrusion"])
+
     def test_keepout_multilayer_12_expansion_and_prohibit_type_filtering(self) -> None:
         snap = ProjectSnapshot(
             project_name="ml_keepout",

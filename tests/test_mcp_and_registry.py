@@ -367,6 +367,97 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
             closed = any(a[:2] == ["session", "close"] for a in calls)
             self.assertEqual(closed, expect_close)
 
+    def test_round4_mcp_utf8_over_120kb_chunked_sticky_content_length_and_ndjson(self) -> None:
+        """Verify Content-Length uses exact UTF-8 byte count (not str len) across >120KB Chinese+emoji chunked sticky packets."""
+        import threading
+
+        huge_zh = "嘉立创EDA芯片手册审查🔥🚀：全角标点（）、；：“”《》多字节UTF-8边界测试！" * 1200
+        self.assertGreater(len(huge_zh.encode("utf-8")), 120_000)
+        self.assertGreater(len(huge_zh.encode("utf-8")), len(huge_zh) * 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_dir = Path(td)
+            _write_sample_pdf(pdf_dir / "SAMPLE_LDO.pdf")
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hydrate_audit_report",
+                        "arguments": {
+                            "pdf_dir": str(pdf_dir),
+                            "draft_report": {
+                                "board_name": "中文测试板🔥",
+                                "findings": [{
+                                    "task_id": "T_ZH_HUGE",
+                                    "status": "PASS",
+                                    "pdf_id": "SAMPLE_LDO",
+                                    "datasheet_page": 1,
+                                    "quote_anchor": "as close as possible",
+                                    "datasheet_requirement": "手册要求靠近放置：" + huge_zh,
+                                    "engineering_baseline": None,
+                                    "tool_evidence": {"note": "中文全角标点（测试）🚀"},
+                                }],
+                            },
+                        },
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            ]
+
+            def frame_cl(obj):
+                b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                return f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+
+            sticky_cl = b"".join(frame_cl(m) for m in msgs)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT / "src")
+            with subprocess.Popen(
+                [sys.executable, "-m", "chipspec_auditor", "mcp-serve"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            ) as proc:
+                def _writer():
+                    assert proc.stdin is not None
+                    for i in range(0, len(sticky_cl), 137):
+                        proc.stdin.write(sticky_cl[i:i + 137])
+                        proc.stdin.flush()
+                    proc.stdin.close()
+
+                t = threading.Thread(target=_writer)
+                t.start()
+                assert proc.stdout is not None and proc.stderr is not None
+                raw_out = proc.stdout.read()
+                raw_err = proc.stderr.read()
+                proc.wait(timeout=30)
+                t.join()
+                self.assertEqual(proc.returncode, 0, msg=raw_err)
+                self.assertEqual(raw_err, b"")
+
+            # Strictly decode Content-Length responses by UTF-8 byte lengths
+            resps = []
+            pos = 0
+            while pos < len(raw_out):
+                sep = raw_out.find(b"\r\n\r\n", pos)
+                self.assertNotEqual(sep, -1)
+                cl = int(raw_out[pos:sep].decode("ascii").split(":", 1)[1].strip())
+                body = raw_out[sep + 4 : sep + 4 + cl]
+                self.assertEqual(len(body), cl)
+                resps.append(json.loads(body.decode("utf-8")))
+                pos = sep + 4 + cl
+            self.assertEqual(len(resps), 3)
+            hyd = json.loads(resps[1]["result"]["content"][0]["text"])
+            self.assertTrue(hyd["summary"]["validation_passed"])
+            self.assertEqual(hyd["report"]["findings"][0]["datasheet_requirement"], "手册要求靠近放置：" + huge_zh)
+
+            # Also verify NDJSON sticky back-to-back >120KB UTF-8
+            nd_in = ("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n").encode("utf-8")
+            p_nd = subprocess.run([sys.executable, "-m", "chipspec_auditor", "mcp-serve"], input=nd_in, capture_output=True, env=env, timeout=30)
+            self.assertEqual(p_nd.returncode, 0, msg=p_nd.stderr)
+            nd_resps = [json.loads(l.decode("utf-8")) for l in p_nd.stdout.splitlines() if l.strip()]
+            self.assertEqual(len(nd_resps), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

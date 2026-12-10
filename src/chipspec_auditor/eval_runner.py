@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,8 @@ Workflow:
    - tool_evidence (deterministic evidence from tools)
    - reasoning (concise explanation keeping datasheet text and tool engineering baseline strictly separate)
 """
+
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 def compute_pairwise_jaccard(fail_sets: list[set[str]]) -> float:
@@ -70,20 +73,77 @@ def _post_chat_completion(
     api_key: str,
     payload: dict[str, Any],
     timeout: int = 120,
+    max_retries: int = 2,
+    retry_backoff_s: float = 0.4,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    body_bytes = json.dumps(payload).encode("utf-8")
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            code = exc.code
+            if code in _RETRYABLE_HTTP_CODES and attempt < max_retries:
+                exc.close()
+                try:
+                    delay = min(float(retry_after), 5.0) if retry_after else retry_backoff_s * (2 ** attempt)
+                except ValueError:
+                    delay = retry_backoff_s * (2 ** attempt)
+                time.sleep(delay)
+                continue
+            exc.close()
+            raise RuntimeError(f"HTTP {code}: {exc.reason}") from None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(retry_backoff_s * (2 ** attempt))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _error_run_result(
+    model: str,
+    elapsed_s: float,
+    tool_calls: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    error_msg: str,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": error_msg,
+        "model": model,
+        "elapsed_s": elapsed_s,
+        "tool_calls": tool_calls,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "fail_task_ids": [],
+        "validation": {
+            "ok": False,
+            "validation_passed": False,
+            "total_findings": 0,
+            "verified": 0,
+            "failed": 0,
+            "skipped_no_pdf": 0,
+            "schema_errors": [{"index": None, "task_id": None, "error": error_msg}],
+            "honesty_errors": [],
+            "honesty_warnings": [],
+            "failed_items": [],
+        },
+        "report": None,
+    }
 
 
 def run_single_blind_audit(
@@ -96,8 +156,14 @@ def run_single_blind_audit(
     max_steps: int = 16,
     temperature: float = 0.0,
     timeout: int = 120,
+    max_retries: int = 2,
+    retry_backoff_s: float = 0.4,
 ) -> dict[str, Any]:
-    """Run one independent, stateless blind audit turn loop via OpenAI-compatible tool calling."""
+    """
+    Run one independent, stateless blind audit turn loop via OpenAI-compatible tool calling.
+    Gracefully handles HTTP 429/5xx retries, timeouts, malformed tool JSON arguments (fed back
+    to the model for self-correction), and non-JSON final output without uncaught crashes.
+    """
     tools = list_openai_tools()
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -116,23 +182,39 @@ def run_single_blind_audit(
     final_content = ""
 
     for _ in range(max_steps):
-        resp = _post_chat_completion(
-            base_url,
-            api_key,
-            {
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "temperature": temperature,
-            },
-            timeout=timeout,
-        )
+        try:
+            resp = _post_chat_completion(
+                base_url,
+                api_key,
+                {
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": temperature,
+                },
+                timeout=timeout,
+                max_retries=max_retries,
+                retry_backoff_s=retry_backoff_s,
+            )
+        except Exception as exc:
+            return _error_run_result(
+                model, round(time.perf_counter() - t0, 2), tool_calls_count, prompt_tokens, completion_tokens,
+                f"HTTP_COMPLETION_FAILED: {type(exc).__name__}: {exc}",
+            )
+
         usage = resp.get("usage") or {}
         prompt_tokens += int(usage.get("prompt_tokens") or 0)
         completion_tokens += int(usage.get("completion_tokens") or 0)
 
-        msg = resp["choices"][0]["message"]
+        choices = resp.get("choices") or []
+        if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+            return _error_run_result(
+                model, round(time.perf_counter() - t0, 2), tool_calls_count, prompt_tokens, completion_tokens,
+                "MALFORMED_API_RESPONSE: missing choices[0].message",
+            )
+
+        msg = choices[0]["message"]
         messages.append(msg)
         tcalls = msg.get("tool_calls") or []
         if not tcalls:
@@ -141,19 +223,35 @@ def run_single_blind_audit(
 
         for tc in tcalls:
             tool_calls_count += 1
-            fn_name = tc["function"]["name"]
-            raw_args = tc["function"].get("arguments") or "{}"
-            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            result = dispatch_tool(fn_name, args)
+            fn_obj = tc.get("function") if isinstance(tc, dict) else {}
+            fn_name = fn_obj.get("name", "")
+            raw_args = fn_obj.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
+                    raise ValueError("Tool arguments must decode to a JSON object.")
+                result = dispatch_tool(fn_name, args)
+            except Exception as exc:
+                result = {"ok": False, "error": f"INVALID_TOOL_ARGUMENTS: {type(exc).__name__}: {exc}"}
+
             messages.append({
                 "role": "tool",
-                "tool_call_id": tc["id"],
+                "tool_call_id": tc.get("id", f"call_{tool_calls_count}"),
                 "name": fn_name,
                 "content": json.dumps(result, ensure_ascii=False),
             })
 
     elapsed_s = round(time.perf_counter() - t0, 2)
-    draft = _extract_json_object(final_content)
+    try:
+        draft = _extract_json_object(final_content)
+        if not isinstance(draft, dict):
+            raise ValueError("Final model output must be a JSON object.")
+    except Exception as exc:
+        return _error_run_result(
+            model, elapsed_s, tool_calls_count, prompt_tokens, completion_tokens,
+            f"INVALID_FINAL_JSON: {type(exc).__name__}: {exc}",
+        )
+
     hydrated, validation = hydrate_audit_report(draft, Path(pdf_dir))
     fail_ids = sorted(
         str(f["task_id"])
@@ -161,6 +259,7 @@ def run_single_blind_audit(
         if isinstance(f, dict) and f.get("status") == "FAIL" and f.get("task_id")
     )
     return {
+        "ok": validation["validation_passed"],
         "model": model,
         "elapsed_s": elapsed_s,
         "tool_calls": tool_calls_count,
@@ -181,6 +280,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pdf-dir", required=True, help="Path to cached datasheet PDFs directory")
     parser.add_argument("--runs", type=int, default=3, help="Number of independent stateless runs")
     parser.add_argument("--max-steps", type=int, default=16)
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--out-dir", type=Path, default=None, help="Optional directory to save per-run reports & summary")
     args = parser.parse_args(argv)
 
@@ -199,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
             project=args.project,
             pdf_dir=args.pdf_dir,
             max_steps=args.max_steps,
+            timeout=args.timeout,
+            max_retries=args.max_retries,
         )
         runs_out.append(res)
         fail_sets.append(set(res["fail_task_ids"]))
@@ -219,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         "per_run": [
             {
                 "run": i + 1,
+                "ok": r.get("ok", False),
+                "error": r.get("error"),
                 "tool_calls": r["tool_calls"],
                 "elapsed_s": r["elapsed_s"],
                 "prompt_tokens": r["prompt_tokens"],

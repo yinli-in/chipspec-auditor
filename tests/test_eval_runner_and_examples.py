@@ -127,6 +127,112 @@ class TestPublicExamplesAndEvalRunner(unittest.TestCase):
         self.assertTrue(res["validation"]["validation_passed"])
         self.assertEqual(res["fail_task_ids"], ["U1_PIN3_EN_CTRL", "U1_PIN5_OUT_DECOUPLING"])
 
+    def test_round4_eval_runner_real_local_http_multiturn_and_fault_injection(self) -> None:
+        """Full closed-loop real local HTTP OpenAI-compatible server test: happy multi-turn + 429 retry + bad tool JSON + 500/timeout/non-JSON."""
+        import http.server
+        import socketserver
+        import threading
+        import time
+
+        c1_board = str(EXAMPLES_DIR / "case1_power_ldo_faults" / "before_faults.json")
+        c1_draft = json.loads((EXAMPLES_DIR / "case1_power_ldo_faults" / "sample_draft_report.json").read_text(encoding="utf-8"))
+        state = {"mode": "happy", "calls": 0}
+
+        class _ThreadingHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                req_body = json.loads(self.rfile.read(n).decode("utf-8"))
+                state["calls"] += 1
+                m = state["mode"]
+                if m == "429_recover":
+                    if state["calls"] == 1:
+                        self.send_response(429)
+                        self.send_header("Retry-After", "0.05")
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"rate_limit"}')
+                        return
+                    msg = {"role": "assistant", "content": json.dumps(c1_draft, ensure_ascii=False)}
+                elif m == "500_fail":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"server_error"}')
+                    return
+                elif m == "timeout":
+                    time.sleep(1.2)
+                    try:
+                        self.send_response(200)
+                        self.end_headers()
+                    except OSError:
+                        pass
+                    return
+                elif m == "bad_tool_self_correct":
+                    if state["calls"] == 1:
+                        msg = {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "discover_board", "arguments": "{BAD"}}],
+                        }
+                    else:
+                        if "INVALID_TOOL_ARGUMENTS" not in req_body["messages"][-1]["content"]:
+                            raise AssertionError("Expected INVALID_TOOL_ARGUMENTS feedback to LLM")
+                        msg = {"role": "assistant", "content": json.dumps(c1_draft, ensure_ascii=False)}
+                elif m == "non_json_final":
+                    msg = {"role": "assistant", "content": "plain text without json"}
+                else:
+                    tool_msgs = [x for x in req_body["messages"] if x.get("role") == "tool"]
+                    if len(tool_msgs) == 0:
+                        msg = {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "discover_board", "arguments": json.dumps({"project": c1_board})}}],
+                        }
+                    else:
+                        msg = {"role": "assistant", "content": json.dumps(c1_draft, ensure_ascii=False)}
+
+                body = json.dumps({"usage": {"prompt_tokens": 80, "completion_tokens": 20}, "choices": [{"message": msg}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _ThreadingHTTP(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{port}/v1"
+        try:
+            # 1. Happy path multi-turn HTTP tool loop
+            state.update(mode="happy", calls=0)
+            r_ok = run_single_blind_audit(base_url=base_url, model="m", api_key="k", project=c1_board, pdf_dir=str(SAMPLE_PDFS), timeout=2, max_retries=1, retry_backoff_s=0.02)
+            self.assertTrue(r_ok["ok"])
+            self.assertEqual(r_ok["tool_calls"], 1)
+
+            # 2. HTTP 429 automatic retry recovery
+            state.update(mode="429_recover", calls=0)
+            r_429 = run_single_blind_audit(base_url=base_url, model="m", api_key="k", project=c1_board, pdf_dir=str(SAMPLE_PDFS), timeout=2, max_retries=1, retry_backoff_s=0.02)
+            self.assertTrue(r_429["ok"])
+
+            # 3. Malformed tool JSON fed back to model -> self-corrects without crashing
+            state.update(mode="bad_tool_self_correct", calls=0)
+            r_bad_tc = run_single_blind_audit(base_url=base_url, model="m", api_key="k", project=c1_board, pdf_dir=str(SAMPLE_PDFS), timeout=2, max_retries=1, retry_backoff_s=0.02)
+            self.assertTrue(r_bad_tc["ok"])
+
+            # 4. Persistent HTTP 500, timeout, and non-JSON final output degrade to structured ok=False (0 crashes)
+            for fault_mode, expected_prefix in (("500_fail", "HTTP_COMPLETION_FAILED"), ("timeout", "HTTP_COMPLETION_FAILED"), ("non_json_final", "INVALID_FINAL_JSON")):
+                state.update(mode=fault_mode, calls=0)
+                r_err = run_single_blind_audit(base_url=base_url, model="m", api_key="k", project=c1_board, pdf_dir=str(SAMPLE_PDFS), timeout=1, max_retries=0, retry_backoff_s=0.01)
+                self.assertFalse(r_err["ok"])
+                self.assertFalse(r_err["validation"]["validation_passed"])
+                self.assertIn(expected_prefix, r_err["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,11 +93,24 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _read_exact(stream: BinaryIO, n: int) -> bytes:
+    """Read exactly `n` UTF-8 bytes across fragmented OS pipe chunks, returning fewer only on true EOF."""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
     """
     Read one JSON-RPC message from stdio, automatically supporting BOTH:
     - Newline-delimited JSON (standard MCP stdio transport)
-    - Content-Length framed JSON (LSP-style stdio framing)
+    - Content-Length framed JSON (LSP-style stdio framing, strictly measured in UTF-8 bytes)
     Returns (parsed_message_or_None_on_EOF, framing_mode).
     """
     while True:
@@ -121,8 +134,10 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
                     hk, hv = hdr_line.decode("ascii", errors="ignore").split(":", 1)
                     headers[hk.strip().lower()] = hv.strip()
             length = int(headers.get("content-length", "0"))
-            body = stream.read(length) if length > 0 else b""
-            if not body:
+            if length <= 0:
+                return None, "content-length"
+            body = _read_exact(stream, length)
+            if len(body) < length:
                 return None, "content-length"
             return json.loads(body.decode("utf-8")), "content-length"
 
@@ -148,7 +163,7 @@ def serve_stdio(in_stream: BinaryIO | None = None, out_stream: BinaryIO | None =
     while True:
         try:
             msg, framing = _read_message(reader)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             err_resp = {
                 "jsonrpc": "2.0",
                 "id": None,

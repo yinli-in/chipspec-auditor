@@ -117,6 +117,19 @@
       "h610_mcp_inspect_payload_reduction": "786979 B -> 59338 B (-92.5%)",
       "inner_layers_verified": [15, 16, 17, 18],
       "adversarial_chaos_tracebacks": 0
+    },
+    {
+      "board": "aidileide/eprj3-eco-pilot (breath555 40 parts USB-C+TP4056+DW01+G+TLC555 & prompt-badge-4layer 295 parts 4-layer USB-C+CH32V203+dual HT16K33A+ME6211+LSM6DS3TR-C)",
+      "date": "2026-12-10",
+      "breath555_flash_cli_calls": 10,
+      "breath555_verbatim_backfill": "12/12 (100% across Flash & Pro; J1_USB_TYPEC_CC=PASS, U2 DW01+G BAT_N=PASS, U1 CE=PASS, U1 VCC=FAIL)",
+      "prompt_badge_flash_cli_calls": 15,
+      "prompt_badge_pro_cli_calls": 14,
+      "prompt_badge_cross_tier_status_agreement": "16/16 (100.0%, FAIL Jaccard = 1.000)",
+      "prompt_badge_verbatim_backfill": "26/26 (100% across Flash & Pro, 6/6 missing-PDF HT16K33A -> UNKNOWN)",
+      "mcp_utf8_over_184kb_chunked_sticky": "PASS (Content-Length & NDJSON, 137-byte chunks, 0 truncation)",
+      "eval_runner_real_local_http_6_modes": "PASS (happy + 429 retry + bad tool JSON recovery + 500/timeout/non-JSON structured errors, 0 uncaught crashes)",
+      "notes": "OpenAI Codex third-party proxy (hubcodex.fun) returned upstream HTTP 502/503 during Round 4, so independent Gemini Pro was used for cross-tier verification; exposed & fixed circular PROHIBIT keepout geometry (eliminating both zero-area collapse and 45-deg AABB corner false positives), USB-C CC1/CC2 5.1kOhm, CAN/RS485/motor/CE/isolated-GND discovery, 0-pad QR exclusion, MCP _read_exact UTF-8 framing, and eval_runner HTTP retries."
     }
   ]
 }

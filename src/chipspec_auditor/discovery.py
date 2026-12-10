@@ -9,13 +9,14 @@ from typing import Any
 from .keepout import inspect_all_keepout_zones
 from .models import ComponentInfo, ProjectSnapshot
 from .pdf_tools import compact_pdf_toc_index
-from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf
+from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf, parse_resistance_ohm
 
 # Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
 POWER_PIN_RE = re.compile(
     r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|"
-    r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|AVCC|VIN|VOUT)[A-Z0-9_-]*|"
-    r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|"
+    r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|AVCC|PVCC|VIN|VOUT)[A-Z0-9_-]*|"
+    r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|PVCC[A-Z0-9_-]*|VM\d*|VBB\d*|VPWR\d*|VCP\d*|"
+    r"VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|"
     r"\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
     re.I,
 )
@@ -26,16 +27,22 @@ GND_PIN_RE = re.compile(
 )
 NC_PIN_RE = re.compile(r"^(?:NC\d*|N/C|DNC)$", re.I)
 RESET_ONLY_RE = re.compile(r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$)", re.I)
-ENABLE_ONLY_RE = re.compile(r"(?:^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$)", re.I)
+ENABLE_ONLY_RE = re.compile(
+    r"(?:^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$)",
+    re.I,
+)
 MCU_BOOT_PIN_RE = re.compile(r"(?:BOOT\d+$)", re.I)
 RESET_BOOT_PIN_RE = re.compile(
     r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$|"
-    r"^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|BOOT\d+$)",
+    r"^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$|"
+    r"^N?FAULT#?$|BOOT\d+$)",
     re.I,
 )
 DCDC_FB_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:V?FB\d*|COMP\d*))$", re.I)
 DCDC_SW_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:SW\d*|LX\d*|PHASE\d*))$", re.I)
 DCDC_BOOT_PIN_RE = re.compile(r"^(?:BST\d*|BOOT\d*)$", re.I)
+DIFF_BUS_PIN_RE = re.compile(r"^(?:CAN_?H|CAN_?L|RS485_?[AB])$", re.I)
+RS485_CTRL_PIN_RE = re.compile(r"^(?:RO|DI|DE|RE#?|/RE|nRE)$", re.I)
 SIGNAL_OUT_PIN_RE = re.compile(r"(?:^\d*OUT\d*$|OUT\d*$|_OUT$)", re.I)
 ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
 CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XC?IN|XC?OUT|CLK)", re.I)
@@ -153,9 +160,15 @@ def find_caps_to_gnd(
     ref_y: float | None,
     *,
     max_caps: int = 8,
+    extra_gnd_nets: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not net_name:
         return []
+    gnd_extra = extra_gnd_nets or set()
+
+    def _is_ref_gnd(n: str) -> bool:
+        return is_gnd_net(n) or (n in gnd_extra)
+
     found: list[dict[str, Any]] = []
     for c in snapshot.components:
         if not c.is_capacitor or len(c.pads) != 2:
@@ -163,9 +176,9 @@ def find_caps_to_gnd(
         p_vals = list(c.pads.values())
         n0, n1 = p_vals[0].net, p_vals[1].net
         mp = None
-        if n0 == net_name and is_gnd_net(n1):
+        if n0 == net_name and _is_ref_gnd(n1):
             mp = p_vals[0]
-        elif n1 == net_name and is_gnd_net(n0):
+        elif n1 == net_name and _is_ref_gnd(n0):
             mp = p_vals[1]
         if mp:
             d_mm = None
@@ -180,6 +193,80 @@ def find_caps_to_gnd(
             })
     found.sort(key=lambda x: (x["distance_mm"] is None, x["distance_mm"] if x["distance_mm"] is not None else 1e9))
     return found[:max_caps]
+
+
+def _find_resistors_between_nets(
+    snapshot: ProjectSnapshot,
+    net_a: str,
+    net_b: str | None = None,
+    *,
+    to_gnd: bool = False,
+) -> list[dict[str, Any]]:
+    """Find 2-pin resistors between net_a and either net_b or any GND net."""
+    if not net_a:
+        return []
+    found: list[dict[str, Any]] = []
+    for c in snapshot.components:
+        if not c.is_resistor or len(c.pads) != 2:
+            continue
+        p_vals = list(c.pads.values())
+        n0, n1 = p_vals[0].net, p_vals[1].net
+        matched = False
+        if to_gnd:
+            matched = (n0 == net_a and is_gnd_net(n1)) or (n1 == net_a and is_gnd_net(n0))
+        elif net_b:
+            matched = (n0 == net_a and n1 == net_b) or (n1 == net_a and n0 == net_b)
+        if matched:
+            found.append({
+                "designator": c.designator,
+                "value": c.value_raw,
+                "resistance_ohm": parse_resistance_ohm(c.value_raw),
+            })
+    return found
+
+
+def discover_usb_typec_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
+    """
+    Zero-hardcoding universal USB Type-C CC1/CC2 5.1kOhm pull-down verification for CONN components.
+    Detects: shared CC1/CC2 short (breaks C-to-C cables), floating CC pins, and Rd resistance check (~5.1kOhm).
+    """
+    checks: list[dict[str, Any]] = []
+    for c in snapshot.components:
+        cc_map: dict[str, tuple[str, str]] = {}
+        for pnum, pad in c.pads.items():
+            sn = (pad.symbol_name or "").strip().upper()
+            if sn in ("CC1", "CC2"):
+                cc_map[sn] = (pnum, pad.net.strip())
+        if not cc_map:
+            continue
+        cc1_pin, cc1_net = cc_map.get("CC1", ("", ""))
+        cc2_pin, cc2_net = cc_map.get("CC2", ("", ""))
+        cc1_res = _find_resistors_between_nets(snapshot, cc1_net, to_gnd=True) if cc1_net else []
+        cc2_res = _find_resistors_between_nets(snapshot, cc2_net, to_gnd=True) if cc2_net else []
+
+        def _has_5k1(rlist: list[dict[str, Any]]) -> bool:
+            return any(r["resistance_ohm"] is not None and 4500.0 <= r["resistance_ohm"] <= 5600.0 for r in rlist)
+
+        shorted = bool(cc1_net and cc2_net and cc1_net == cc2_net)
+        if shorted:
+            flag = "CC1_CC2_SHORTED_TOGETHER"
+        elif not cc1_net or not cc2_net:
+            flag = "FLOATING_CC_PIN"
+        elif _has_5k1(cc1_res) and _has_5k1(cc2_res):
+            flag = "VALID_DUAL_5K1_SINK"
+        else:
+            flag = "NON_5K1_OR_ACTIVE_PD_CC"
+
+        checks.append({
+            "task_id": f"{c.designator}_USB_TYPEC_CC",
+            "category": "usb_typec_cc",
+            "designator": c.designator,
+            "manufacturer_part": c.manufacturer_part,
+            "cc1": {"pin": cc1_pin, "net": cc1_net, "gnd_resistors": cc1_res, "net_2hop": get_net_2hop_subgraph(snapshot, cc1_net, exclude_designator=c.designator) if cc1_net else {}},
+            "cc2": {"pin": cc2_pin, "net": cc2_net, "gnd_resistors": cc2_res, "net_2hop": get_net_2hop_subgraph(snapshot, cc2_net, exclude_designator=c.designator) if cc2_net else {}},
+            "deterministic_cc_flag": flag,
+        })
+    return checks
 
 
 def evaluate_power_cap_baseline(caps: list[dict[str, Any]], b: EngineeringBaselines) -> dict[str, Any]:
@@ -262,9 +349,39 @@ def discover_ic_tasks(
     tasks: list[dict[str, Any]] = []
     floating_analog: list[str] = []
 
-    # Detect generically whether this IC is a switching DC-DC regulator (has SW/LX/PHASE or FB pin)
+    # Detect generically whether this IC is a switching DC-DC regulator or RS485/CAN transceiver
     ic_sym_names = {(p.symbol_name or "").strip().upper() for p in ic.pads.values() if p.symbol_name}
     is_switching_reg = any(DCDC_SW_PIN_RE.match(s) or DCDC_FB_PIN_RE.match(s) for s in ic_sym_names)
+    is_rs485_ic = any(RS485_CTRL_PIN_RE.match(s) for s in ic_sym_names) and ({"A", "B"} <= ic_sym_names)
+    # Include the IC's own GND pin net(s) (e.g. BAT_N on battery-protection ICs like DW01+G!)
+    ic_gnd_nets = {
+        p.net.strip()
+        for p in ic.pads.values()
+        if p.net.strip() and p.symbol_name and _matches_pin_tokens(p.symbol_name.strip(), GND_PIN_RE)
+    }
+
+    # Check differential industrial bus pair (CANH/CANL or RS485 A/B) for 120-ohm termination resistor
+    diff_pair_nets: dict[str, tuple[str, str]] = {}
+    for pnum, pad in ic.pads.items():
+        sn = (pad.symbol_name or "").strip().upper()
+        if sn in ("CANH", "CAN_H", "CANL", "CAN_L", "RS485_A", "RS485_B") or (is_rs485_ic and sn in ("A", "B")):
+            diff_pair_nets[sn] = (pnum, pad.net.strip())
+    for pos_k, neg_k, bus_label in (("CANH", "CANL", "CAN"), ("CAN_H", "CAN_L", "CAN"), ("RS485_A", "RS485_B", "RS485"), ("A", "B", "RS485")):
+        if pos_k in diff_pair_nets and neg_k in diff_pair_nets:
+            p_pos, n_pos = diff_pair_nets[pos_k]
+            p_neg, n_neg = diff_pair_nets[neg_k]
+            term_res = _find_resistors_between_nets(snapshot, n_pos, n_neg) if (n_pos and n_neg) else []
+            tasks.append({
+                "task_id": f"{ic.designator}_{bus_label}_DIFF_BUS",
+                "category": "industrial_bus_interface",
+                "bus_type": bus_label,
+                "pos_pin": f"Pin {p_pos}({pos_k})={n_pos}",
+                "neg_pin": f"Pin {p_neg}({neg_k})={n_neg}",
+                "termination_resistors_between_pair": term_res,
+                "pos_2hop": get_net_2hop_subgraph(snapshot, n_pos, exclude_designator=ic.designator) if n_pos else {},
+                "neg_2hop": get_net_2hop_subgraph(snapshot, n_neg, exclude_designator=ic.designator) if n_neg else {},
+            })
+            break
 
     for pnum, pad in ic.pads.items():
         sname = (pad.symbol_name or "").strip()
@@ -306,8 +423,8 @@ def discover_ic_tasks(
             })
             continue
 
-        if _matches_pin_tokens(sname, POWER_PIN_RE) and net and not is_gnd_net(net):
-            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil)
+        if _matches_pin_tokens(sname, POWER_PIN_RE) and net and not is_gnd_net(net) and net not in ic_gnd_nets:
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets)
             if _is_power_rail_net(net) or caps:
                 tasks.append({
                     "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
@@ -433,6 +550,7 @@ def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | 
             "note": "Engineering baselines are tool-level layout thresholds and MUST NOT be misattributed to manufacturer datasheets.",
         },
         "ics": ics_overview,
+        "usb_typec_checks": discover_usb_typec_checks(snapshot),
         "keepout_audits": compact_keepouts,
         "warnings": list(snapshot.warnings),
     }
@@ -463,6 +581,12 @@ def inspect_ic_context(
                     pdf_indices[pid] = compact_pdf_toc_index(pdf_file, pid)
                 except Exception as exc:
                     pdf_indices[pid] = {"pdf_id": pid, "error": str(exc)}
+            else:
+                pdf_indices[pid] = {
+                    "pdf_id": pid,
+                    "warning": "MISSING_PDF",
+                    "note": f"Expected local PDF '{pid}.pdf' not found in pdf_dir; fetch it or mark findings UNKNOWN with pdf_id=null.",
+                }
         ics_out.append({
             "designator": ic.designator,
             "lcsc_part": ic.lcsc_part,

@@ -99,6 +99,9 @@ _DISCRETE_DESIGNATOR_RE = re.compile(r"^(?:Q|VT|MOS|D|TVS|ESD|DZ|SW|KEY|BTN|S|FB
 _IC_DESIGNATOR_RE = re.compile(r"^(?:U|IC|AU|SU|PU|DU|MCU|CPU|SOC)\d+", re.I)
 
 
+_GRAPHIC_ONLY_KEYWORDS = ("二维码", "qrcode", "qr_code", "logo", "fiducial", "markpoint", "silkscreen")
+
+
 def _infer_component_kind(
     designator: str,
     pad_count: int,
@@ -110,6 +113,9 @@ def _infer_component_kind(
     d = designator.strip().upper()
     part_fp_blob = f"{mfr_part} {footprint_name}".lower()
     meta_blob = f"{part_fp_blob} {dev_attrs.get('LCSC Part Name', '')}".lower()
+
+    if any(kw in part_fp_blob for kw in _GRAPHIC_ONLY_KEYWORDS):
+        return "OTHER"
 
     if d.startswith("C") and not d.startswith(("CN", "CON", "CG", "CPU")):
         return "CAP"
@@ -124,6 +130,8 @@ def _infer_component_kind(
     if _CONN_DESIGNATOR_RE.match(d):
         return "CONN"
     if _IC_DESIGNATOR_RE.match(d):
+        if pad_count == 0:
+            return "OTHER"
         if any(kw in part_fp_blob for kw in _MECH_CONN_ONLY_KEYWORDS):
             return "CONN"
         return "IC"
@@ -241,6 +249,12 @@ def _bbox_from_path(path_obj: Any) -> tuple[float, float, float, float] | None:
         if isinstance(node[0], list):
             for sub in node:
                 walk(sub)
+            return
+        # Circle format: ["CIRCLE", cx, cy, radius] (e.g. mounting-hole or circular PROHIBIT keepout)
+        if node[0] == "CIRCLE" and len(node) >= 4 and all(isinstance(v, (int, float)) for v in node[1:4]):
+            cx, cy, r = float(node[1]), float(node[2]), abs(float(node[3]))
+            xs.extend([cx - r, cx + r])
+            ys.extend([cy - r, cy + r])
             return
         # Rectangle format: ["R", x, y, width, height, ...]
         if node[0] == "R" and len(node) >= 5 and all(isinstance(v, (int, float)) for v in node[1:5]):
@@ -513,9 +527,28 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
             if prohibit:
                 bb = _bbox_from_path(payload.get("path"))
                 if bb:
+                    raw_zname = str(payload.get("name") or "").strip()
+                    if (not raw_zname or raw_zname.upper() == "PROHIBIT") and rid:
+                        zone_id = f"PROHIBIT_{rid[:8]}"
+                    else:
+                        zone_id = raw_zname or rid
+                    # Preserve exact circular geometry for single-CIRCLE keepouts (avoids 45-deg AABB corner false positives)
+                    circ_center: tuple[float, float] | None = None
+                    circ_radius: float | None = None
+                    raw_path = payload.get("path")
+                    if (
+                        isinstance(raw_path, list)
+                        and len(raw_path) == 1
+                        and isinstance(raw_path[0], list)
+                        and len(raw_path[0]) >= 4
+                        and raw_path[0][0] == "CIRCLE"
+                        and all(isinstance(v, (int, float)) for v in raw_path[0][1:4])
+                    ):
+                        circ_center = (float(raw_path[0][1]), float(raw_path[0][2]))
+                        circ_radius = abs(float(raw_path[0][3]))
                     snapshot.keepout_zones.append(
                         KeepoutZone(
-                            zone_id=str(payload.get("name") or rid),
+                            zone_id=zone_id,
                             layer=int(payload.get("layerId", 1) or 1),
                             x1_mil=bb[0],
                             y1_mil=bb[1],
@@ -523,6 +556,8 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                             y2_mil=bb[3],
                             description=f"PCB prohibit region ({','.join(map(str, prohibit))})",
                             prohibit_types=[str(x) for x in prohibit],
+                            circle_center_mil=circ_center,
+                            circle_radius_mil=circ_radius,
                         )
                     )
 

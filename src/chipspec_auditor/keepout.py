@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .models import KeepoutZone, ProjectSnapshot
+
+
+def _point_to_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    len_sq = dx * dx + dy * dy
+    if len_sq < 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / len_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
 def _seg_intersects_rect(
@@ -57,20 +67,51 @@ def inspect_region_keepout(
     zone_id: str = "custom_region",
     description: str = "",
     prohibit_types: list[str] | None = None,
+    circle_center_mil: tuple[float, float] | None = None,
+    circle_radius_mil: float | None = None,
 ) -> dict[str, Any]:
     """
     Zero-hallucination physical scan of traces, vias, copper pours, and component pads inside a PCB keepout region.
-    Automatically expands EasyEDA Multi-Layer (layer=12) across all copper layers and respects `prohibit_types`
-    when specified (so copper-only keepouts do not falsely flag traces/vias, and multi-layer antenna keepouts are never missed).
+    Automatically expands EasyEDA Multi-Layer (layer=12) across all copper layers, supports exact circular
+    PROHIBIT geometry (preventing 45-degree AABB corner false positives), and respects `prohibit_types`.
     """
     rx1, rx2 = min(x1_mil, x2_mil), max(x1_mil, x2_mil)
     ry1, ry2 = min(y1_mil, y2_mil), max(y1_mil, y2_mil)
     layer_set = set(layers)
     ptypes = {str(p).upper() for p in (prohibit_types or []) if str(p).strip()}
+    is_circle = circle_center_mil is not None and circle_radius_mil is not None and circle_radius_mil > 0.0
 
     check_traces = (not ptypes) or bool(ptypes & {"TRACK", "TRACE", "ROUTING", "LINE", "ALL"})
     check_vias = (not ptypes) or bool(ptypes & {"VIA", "TRACK", "ROUTING", "ALL"})
     check_pours = (not ptypes) or bool(ptypes & {"COPPER", "POUR", "FILL", "PLANE", "ALL"})
+
+    def _trace_hits(t) -> bool:
+        if is_circle:
+            assert circle_center_mil is not None and circle_radius_mil is not None
+            cx, cy = circle_center_mil
+            return _point_to_seg_dist(cx, cy, t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil) <= (
+                circle_radius_mil + max(t.width_mil, 0.0) / 2.0
+            )
+        return _seg_intersects_rect(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, rx1, ry1, rx2, ry2)
+
+    def _via_hits(v) -> bool:
+        if is_circle:
+            assert circle_center_mil is not None and circle_radius_mil is not None
+            cx, cy = circle_center_mil
+            return math.hypot(v.center_x_mil - cx, v.center_y_mil - cy) <= (
+                circle_radius_mil + max(v.via_diameter_mil, 0.0) / 2.0
+            )
+        return (
+            (rx1 - v.via_diameter_mil / 2.0 <= v.center_x_mil <= rx2 + v.via_diameter_mil / 2.0)
+            and (ry1 - v.via_diameter_mil / 2.0 <= v.center_y_mil <= ry2 + v.via_diameter_mil / 2.0)
+        )
+
+    def _pad_hits(px: float, py: float) -> bool:
+        if is_circle:
+            assert circle_center_mil is not None and circle_radius_mil is not None
+            cx, cy = circle_center_mil
+            return math.hypot(px - cx, py - cy) <= circle_radius_mil
+        return (rx1 <= px <= rx2) and (ry1 <= py <= ry2)
 
     intruding_lines = [
         {
@@ -84,7 +125,7 @@ def inspect_region_keepout(
         for t in snapshot.traces
         if check_traces
         and _layer_matches(t.layer, layer_set)
-        and _seg_intersects_rect(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, rx1, ry1, rx2, ry2)
+        and _trace_hits(t)
     ]
 
     intruding_vias = [
@@ -95,9 +136,7 @@ def inspect_region_keepout(
             "via_diameter_mil": v.via_diameter_mil,
         }
         for v in snapshot.vias
-        if check_vias
-        and (rx1 - v.via_diameter_mil / 2.0 <= v.center_x_mil <= rx2 + v.via_diameter_mil / 2.0)
-        and (ry1 - v.via_diameter_mil / 2.0 <= v.center_y_mil <= ry2 + v.via_diameter_mil / 2.0)
+        if check_vias and _via_hits(v)
     ]
 
     zone_area = max((rx2 - rx1) * (ry2 - ry1), 1.0)
@@ -120,7 +159,7 @@ def inspect_region_keepout(
         for pnum, pad in c.pads.items():
             if pad.x_mil is None or pad.y_mil is None:
                 continue
-            if _layer_matches(pad.layer, layer_set) and (rx1 <= pad.x_mil <= rx2) and (ry1 <= pad.y_mil <= ry2):
+            if _layer_matches(pad.layer, layer_set) and _pad_hits(pad.x_mil, pad.y_mil):
                 pads_in_region.append({
                     "designator": c.designator,
                     "kind": c.kind,
@@ -154,6 +193,7 @@ def inspect_all_keepout_zones(snapshot: ProjectSnapshot) -> list[dict[str, Any]]
         inspect_region_keepout(
             snapshot, z.x1_mil, z.y1_mil, z.x2_mil, z.y2_mil, [z.layer],
             zone_id=z.zone_id, description=z.description, prohibit_types=z.prohibit_types,
+            circle_center_mil=z.circle_center_mil, circle_radius_mil=z.circle_radius_mil,
         )
         for z in snapshot.keepout_zones
     ]

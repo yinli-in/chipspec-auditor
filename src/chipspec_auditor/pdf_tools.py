@@ -13,8 +13,8 @@ AUTO_KEYWORDS = [
     "reset", "nrst", "power", "supply", "output", "open-collector", "open-drain",
     "pull-up", "pullup", "application", "enable", "schematic", "reference",
     "typical", "antenna", "keepout", "pcb",
-    "引脚", "布局", "指南", "上拉", "开漏", "集电极", "旁路", "电源",
-    "原理图", "外围", "典型", "参考", "应用", "电容", "去耦", "滤波",
+    "引脚", "布局", "指南", "上拉", "开漏", "集电极", "旁路", "电源", "供电",
+    "原理图", "外围", "典型", "典型电路", "参考", "应用", "电容", "去耦", "退耦", "滤波",
     "复位", "天线", "净空", "注意", "靠近", "封装",
 ]
 
@@ -56,7 +56,7 @@ _HIGH_PRIORITY_TOC_KWS = (
     "pinout", "pin ", "power", "regulator", "vreg", "decoupling", "bypass",
     "capacitor", "layout", "guideline", "reset", "nrst", "electrical",
     "schematic", "typical", "application", "antenna", "keepout",
-    "引脚", "电源", "布局", "去耦", "旁路", "电容", "原理图", "外围", "复位", "天线", "注意",
+    "引脚", "电源", "供电", "布局", "去耦", "退耦", "旁路", "电容", "原理图", "典型电路", "外围", "复位", "天线", "注意",
 )
 _LOW_PRIORITY_TOC_NOISE = (
     "instruction set", "spinlock", "register", "registers", "pio ", "dma ",
@@ -196,7 +196,7 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
     return result
 
 
-def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5) -> dict[str, Any]:
+def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 10) -> dict[str, Any]:
     """
     Full-text regex search across all pages with PUA glyph sanitization.
     - Invalid regex syntax (e.g. 'VDD[3:0]' or '[unclosed') falls back safely to literal escaped search.
