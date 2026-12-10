@@ -76,7 +76,7 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             "Page 1 intro.",
             "The NRST pin features a permanent \uf020 pull-up\nresistor (RPU) internally.",
         ])
-        with patch("pymupdf.open", return_value=fake_doc):
+        with patch("chipspec_auditor.pdf_tools._open_verified_pdf", return_value=fake_doc):
             ok, quote = extract_verbatim_from_page(Path("dummy.pdf"), 2, "permanent pull-up resistor (RPU)")
         self.assertTrue(fake_doc.closed)
         self.assertTrue(ok)
@@ -279,6 +279,56 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             self.assertEqual(srch["hit_count"], 1)
             self.assertEqual(srch["match_mode"], "all_terms_fallback")
             self.assertEqual(srch["hits"][0]["page"], 2)
+
+    def test_round3_pdf_hardening_magic_toc_leaders_priority_regex_and_nbsp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Corrupt HTML file disguised as .pdf must be rejected by %PDF- magic check
+            fake_pdf = Path(td) / "FAKE.pdf"
+            fake_pdf.write_bytes(b"<html><body>404 Not Found</body></html>")
+            with self.assertRaises(ValueError):
+                check_pdf_text_quality(fake_pdf)
+            with self.assertRaises(ValueError):
+                search_pdf_pages(fake_pdf, "FAKE", "404")
+            ok_fake, q_fake = extract_verbatim_from_page(fake_pdf, 1, "404")
+            self.assertFalse(ok_fake)
+            self.assertIsNone(q_fake)
+
+            # 2. Dotted TOC leader lines (like 1380-page RP2350A manual) must NOT trigger false SCANNED_OR_GARBLED_PDF
+            long_toc_pdf = Path(td) / "LONG_MANUAL.pdf"
+            with pymupdf.open() as doc:
+                p1 = doc.new_page()
+                lines = [f"Section {i} Power and Pinout " + ". " * 45 + f"{i * 10}" for i in range(1, 25)]
+                p1.insert_text((36, 40), "\n".join(lines), fontsize=8)
+                p2 = doc.new_page()
+                p2.insert_text((36, 40), "VDD[3:0] rail uses a 100\u00a0nF capacitor placed near the pin.")
+                toc = [[1, "3. Software registers", 1]] + [[2, f"3.{i}. Software register output {i}", 1] for i in range(1, 35)]
+                toc.append([1, "6.3. Core voltage regulator power supply", 2])
+                doc.set_toc(toc)
+                doc.save(long_toc_pdf)
+
+            q = check_pdf_text_quality(long_toc_pdf)
+            self.assertTrue(q["is_usable_text_pdf"])
+            self.assertGreater(q["readable_ratio"], 0.85)
+
+            # Hardware-priority TOC ranking surfaces Chapter 6.3 despite 34 earlier software-register entries
+            idx = compact_pdf_toc_index(long_toc_pdf, "LONG_MANUAL")
+            titles = [m["title"] for m in idx["toc_matches"]]
+            self.assertIn("6.3. Core voltage regulator power supply", titles)
+
+            # Invalid regex brackets (e.g. 'VDD[3:0' or '[unclosed') fall back to literal search without crashing
+            srch = search_pdf_pages(long_toc_pdf, "LONG_MANUAL", "VDD[3:0")
+            self.assertEqual(srch["match_mode"], "literal_escaped_fallback")
+            self.assertEqual(srch["hit_count"], 1)
+
+            # NBSP (\u00a0) matches plain ASCII anchor on real PDF, and curly apostrophe (\u2019) matches via _FakeDoc
+            ok_q, quote = extract_verbatim_from_page(long_toc_pdf, 2, "100 nF capacitor placed near")
+            self.assertTrue(ok_q)
+            self.assertIn("100 nF capacitor", quote or "")
+            fake_curly = _FakeDoc(["100\u00a0nF capacitor; it\u2019s placed near the pin."])
+            with patch("chipspec_auditor.pdf_tools._open_verified_pdf", return_value=fake_curly):
+                ok_c, q_c = extract_verbatim_from_page(Path("dummy.pdf"), 1, "100 nF capacitor; it's placed")
+            self.assertTrue(ok_c)
+            self.assertIn("100 nF capacitor", q_c or "")
 
 
 if __name__ == "__main__":

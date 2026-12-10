@@ -146,7 +146,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "pdf_dir": {"type": "string"},
                 "pdf_id": {"type": "string"},
                 "pages": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
-                "max_chars_per_page": {"type": "integer", "default": 2600},
+                "max_chars_per_page": {"type": "integer", "default": 4500},
             },
             "required": ["pdf_dir", "pdf_id", "pages"],
         },
@@ -272,7 +272,7 @@ def _handle_read_pdf_pages(args: dict[str, Any]) -> dict[str, Any]:
     if not pdf_path.exists():
         return {"ok": False, "error": f"PDF not found: {pdf_path}"}
     pages = [int(p) for p in args["pages"]]
-    return read_pdf_pages(pdf_path, str(args["pdf_id"]), pages, max_chars_per_page=int(args.get("max_chars_per_page", 2600)))
+    return read_pdf_pages(pdf_path, str(args["pdf_id"]), pages, max_chars_per_page=int(args.get("max_chars_per_page", 4500)))
 
 
 def _handle_hydrate_audit_report(args: dict[str, Any]) -> dict[str, Any]:

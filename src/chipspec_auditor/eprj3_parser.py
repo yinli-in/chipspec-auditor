@@ -17,6 +17,24 @@ from .models import (
 )
 
 
+def _safe_float(val: Any, default: float = 0.0) -> tuple[float, bool]:
+    if val is None:
+        return default, True
+    try:
+        return float(val), True
+    except (TypeError, ValueError):
+        return default, False
+
+
+def _safe_int(val: Any, default: int = 1) -> tuple[int, bool]:
+    if val is None:
+        return default, True
+    try:
+        return int(val), True
+    except (TypeError, ValueError):
+        return default, False
+
+
 def _parse_e2_stream(file_path: Path) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
@@ -541,10 +559,12 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                     sym_pin_map = smap
                     break
 
-        cx = float(cp.get("x", 0.0))
-        cy = float(cp.get("y", 0.0))
-        angle = float(cp.get("angle", 0.0) or 0.0)
-        layer_id = int(cp.get("layerId", 1) or 1)
+        cx, ok_x = _safe_float(cp.get("x"), 0.0)
+        cy, ok_y = _safe_float(cp.get("y"), 0.0)
+        angle, ok_a = _safe_float(cp.get("angle"), 0.0)
+        layer_id, ok_l = _safe_int(cp.get("layerId"), 1)
+        if not (ok_x and ok_y and ok_a and ok_l):
+            snapshot.warnings.append(f"Malformed transform fields on component {des} ({cid}); defaulted invalid values.")
 
         c_pads: dict[str, PadInfo] = {}
         fp_pads: dict[str, tuple[float, float, int]] = fp_info.get("pads", {})

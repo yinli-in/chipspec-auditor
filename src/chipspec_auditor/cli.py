@@ -24,6 +24,9 @@ def _emit_json(payload: Any) -> int:
     if isinstance(payload, dict):
         if payload.get("ok") is False or payload.get("validation_passed") is False:
             return 1
+        summary = payload.get("summary")
+        if isinstance(summary, dict) and (summary.get("ok") is False or summary.get("validation_passed") is False):
+            return 1
     return 0
 
 
@@ -101,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rpdf.add_argument("--pdf-dir", required=True)
     p_rpdf.add_argument("--pdf-id", required=True)
     p_rpdf.add_argument("--pages", required=True, help="Comma-separated 1-based page numbers, e.g. 17,19,20")
-    p_rpdf.add_argument("--max-chars", type=int, default=2600)
+    p_rpdf.add_argument("--max-chars", type=int, default=4500)
 
     p_hyd = sub.add_parser("hydrate", help="Validate 3-column audit report & deterministically backfill verbatim PDF quotes")
     p_hyd.add_argument("--draft", required=True, help="Path to draft audit report JSON")
@@ -258,7 +261,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "errors": errors}, ensure_ascii=False, indent=2))
             return 2
 
-        snapshot = parse_eprj3_offline(args.project)
+        try:
+            snapshot = parse_eprj3_offline(args.project)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2))
+            return 1
         cli_meta: dict[str, Any] = {"cli_used": False}
 
         if not args.offline:

@@ -34,32 +34,70 @@ def _require_pymupdf():
         ) from exc
 
 
+def _open_verified_pdf(pdf_path: Path):
+    """
+    Open a PDF strictly verifying the %PDF- magic header and filetype='pdf' so PyMuPDF never
+    silently parses an HTML error page or corrupt binary file renamed to .pdf.
+    """
+    if not pdf_path.exists() or not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+    with pdf_path.open("rb") as fh:
+        head = fh.read(1024)
+    if b"%PDF-" not in head:
+        raise ValueError(f"INVALID_OR_CORRUPT_PDF: '{pdf_path.name}' does not have a valid %PDF- header.")
+    pymupdf = _require_pymupdf()
+    try:
+        return pymupdf.open(pdf_path, filetype="pdf")
+    except Exception as exc:
+        raise ValueError(f"INVALID_OR_CORRUPT_PDF: failed to open '{pdf_path.name}': {exc}") from exc
+
+
+_HIGH_PRIORITY_TOC_KWS = (
+    "pinout", "pin ", "power", "regulator", "vreg", "decoupling", "bypass",
+    "capacitor", "layout", "guideline", "reset", "nrst", "electrical",
+    "schematic", "typical", "application", "antenna", "keepout",
+    "引脚", "电源", "布局", "去耦", "旁路", "电容", "原理图", "外围", "复位", "天线", "注意",
+)
+_LOW_PRIORITY_TOC_NOISE = (
+    "instruction set", "spinlock", "register", "registers", "pio ", "dma ",
+    "timer", "uart", "spi ", "i2c ", "pwm ", "software", "debug", "rom ",
+)
+
+
 def sanitize_pdf_text(text: str) -> str:
-    """Strip PUA icon glyphs (\\uE000-\\uF8FF) and normalize line wraps cleanly for exact anchor matching."""
+    """Strip PUA icon glyphs (\\uE000-\\uF8FF), normalize NBSP/line wraps cleanly for exact anchor matching."""
     cleaned = _PUA_RE.sub(" ", text or "")
+    cleaned = cleaned.replace("\u00a0", " ")
     cleaned = re.sub(r"[ \t]*\r?\n[ \t]*", " ", cleaned)
     cleaned = re.sub(r" {2,}", " ", cleaned)
     return cleaned.strip()
 
 
 def check_pdf_text_quality(pdf_path: Path, sample_pages: int = 10) -> dict[str, Any]:
-    """Detect whether a PDF has usable extractable text vs. pure scanned images / garbled glyphs."""
-    pymupdf = _require_pymupdf()
-    with pymupdf.open(pdf_path) as doc:
+    """
+    Detect whether a PDF has usable extractable text vs. pure scanned images / garbled glyphs.
+    Strips TOC leader dots/dashes and whitespace before computing readable ratio so long manuals
+    with multi-page dotted Tables of Contents (e.g. 1380-page RP2350 datasheet) are never falsely rejected.
+    """
+    with _open_verified_pdf(pdf_path) as doc:
         total_pages = len(doc)
         sample_n = min(total_pages, sample_pages)
         raw_chars = 0
+        non_leader_chars = 0
         readable_chars = 0
         for i in range(sample_n):
             t = sanitize_pdf_text(doc[i].get_text())
             raw_chars += len(t)
-            readable_chars += len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", t))
-    ratio = (readable_chars / raw_chars) if raw_chars > 0 else 0.0
-    is_text = raw_chars >= 200 and ratio >= 0.45
+            stripped = re.sub(r"[.\-_=·…\s]+", "", t)
+            non_leader_chars += len(stripped)
+            readable_chars += len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", stripped))
+    ratio = (readable_chars / non_leader_chars) if non_leader_chars > 0 else 0.0
+    is_text = readable_chars >= 150 and ratio >= 0.45
     return {
         "total_pages": total_pages,
         "sampled_pages": sample_n,
         "raw_chars": raw_chars,
+        "readable_chars": readable_chars,
         "readable_ratio": round(ratio, 3),
         "is_usable_text_pdf": is_text,
     }
@@ -114,15 +152,25 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
     automatically falls back to a lightweight per-page keyword index so the auditor can still jump
     straight to pinout / layout / decoupling pages, and flags scanned/unextractable PDFs clearly.
     """
-    pymupdf = _require_pymupdf()
-    with pymupdf.open(pdf_path) as doc:
+    with _open_verified_pdf(pdf_path) as doc:
         total_pages = len(doc)
         toc = doc.get_toc()
-        toc_hits = [
-            {"title": sanitize_pdf_text(title), "page": page}
-            for _, title, page in toc
-            if any(k in title.lower() for k in AUTO_KEYWORDS)
-        ]
+        scored_hits: list[tuple[int, int, dict[str, Any]]] = []
+        for level, title, page in toc:
+            t_clean = sanitize_pdf_text(title)
+            low = t_clean.lower()
+            if not any(k in low for k in AUTO_KEYWORDS):
+                continue
+            score = 0
+            if any(k in low for k in _HIGH_PRIORITY_TOC_KWS):
+                score += 4
+            if level <= 2:
+                score += 2
+            if any(n in low for n in _LOW_PRIORITY_TOC_NOISE):
+                score -= 3
+            scored_hits.append((score, int(page), {"title": t_clean, "page": page}))
+        scored_hits.sort(key=lambda x: (-x[0], x[1]))
+        toc_hits = [item for _, _, item in sorted(scored_hits[:30], key=lambda x: x[1])]
         fallback_pages: list[dict[str, Any]] = []
         raw_chars_sampled = 0
         if not toc_hits:
@@ -139,7 +187,7 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
     result: dict[str, Any] = {
         "pdf_id": pdf_id,
         "total_pages": total_pages,
-        "toc_matches": toc_hits[:20],
+        "toc_matches": toc_hits,
     }
     if not toc_hits:
         result["toc_fallback_keyword_pages"] = fallback_pages[:10]
@@ -151,16 +199,19 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
 def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5) -> dict[str, Any]:
     """
     Full-text regex search across all pages with PUA glyph sanitization.
-    If an exact regex yields 0 hits and `query` is a multi-word plain query (e.g. 'bypass capacitor'
-    or '电源 电容'), automatically falls back to same-page ALL-terms AND matching so agents never waste
-    extra round-trips splitting multi-word queries manually.
+    - Invalid regex syntax (e.g. 'VDD[3:0]' or '[unclosed') falls back safely to literal escaped search.
+    - Multi-word plain queries returning 0 exact-phrase hits fall back to same-page ALL-terms matching.
     """
-    pymupdf = _require_pymupdf()
-    pat = re.compile(query, re.I)
-    hits: list[dict[str, Any]] = []
     match_mode = "regex"
+    try:
+        pat = re.compile(query, re.I)
+    except re.error:
+        pat = re.compile(re.escape(query), re.I)
+        match_mode = "literal_escaped_fallback"
+
+    hits: list[dict[str, Any]] = []
     page_texts: list[str] = []
-    with pymupdf.open(pdf_path) as doc:
+    with _open_verified_pdf(pdf_path) as doc:
         total_pages = len(doc)
         for idx in range(total_pages):
             txt = sanitize_pdf_text(doc[idx].get_text())
@@ -197,30 +248,47 @@ def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5)
     }
 
 
-def read_pdf_pages(pdf_path: Path, pdf_id: str, pages: list[int], max_chars_per_page: int = 2600) -> dict[str, Any]:
-    """Read one or multiple pages in a single batched call with PUA glyph sanitization."""
-    pymupdf = _require_pymupdf()
+def read_pdf_pages(pdf_path: Path, pdf_id: str, pages: list[int], max_chars_per_page: int = 4500) -> dict[str, Any]:
+    """Read one or multiple pages in a single batched call with PUA/NBSP sanitization and explicit truncation flag."""
     out_pages: list[dict[str, Any]] = []
-    with pymupdf.open(pdf_path) as doc:
+    with _open_verified_pdf(pdf_path) as doc:
         total_pages = len(doc)
         for pg in pages:
             if 1 <= pg <= total_pages:
                 txt = sanitize_pdf_text(doc[pg - 1].get_text())
-                out_pages.append({"page": pg, "text": txt[:max_chars_per_page]})
+                entry: dict[str, Any] = {"page": pg, "text": txt[:max_chars_per_page]}
+                if len(txt) > max_chars_per_page:
+                    entry["truncated"] = True
+                    entry["total_chars"] = len(txt)
+                out_pages.append(entry)
             else:
                 out_pages.append({"page": pg, "error": f"Page {pg} out of range 1..{total_pages}"})
     return {"pdf_id": pdf_id, "total_pages": total_pages, "pages": out_pages}
+
+
+def _norm_char_for_match(ch: str) -> str:
+    return (
+        ch.lower()
+        .replace("µ", "u")
+        .replace("μ", "u")
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("“", '"')
+        .replace("”", '"')
+    )
 
 
 def extract_verbatim_from_page(pdf_path: Path, page: int, anchor: str) -> tuple[bool, str | None]:
     """Deterministically extract exact verbatim text from the real PDF page around `anchor`."""
     if not isinstance(page, int) or isinstance(page, bool) or not anchor or not anchor.strip():
         return False, None
-    pymupdf = _require_pymupdf()
-    with pymupdf.open(pdf_path) as doc:
-        if page < 1 or page > len(doc):
-            return False, None
-        raw_page_text = doc[page - 1].get_text()
+    try:
+        with _open_verified_pdf(pdf_path) as doc:
+            if page < 1 or page > len(doc):
+                return False, None
+            raw_page_text = doc[page - 1].get_text()
+    except (FileNotFoundError, ValueError):
+        return False, None
 
     flat = sanitize_pdf_text(raw_page_text)
     anc = sanitize_pdf_text(anchor)
@@ -235,9 +303,9 @@ def extract_verbatim_from_page(pdf_path: Path, page: int, anchor: str) -> tuple[
         idx_map: list[int] = []
         for idx, ch in enumerate(flat):
             if not ch.isspace():
-                chars.append(ch.lower().replace("µ", "u").replace("μ", "u"))
+                chars.append(_norm_char_for_match(ch))
                 idx_map.append(idx)
-        needle = re.sub(r"\s+", "", anc.lower().replace("µ", "u").replace("μ", "u"))
+        needle = re.sub(r"\s+", "", _norm_char_for_match(anc))
         pos = "".join(chars).find(needle)
         if pos == -1:
             return False, None

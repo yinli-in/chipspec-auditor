@@ -280,6 +280,93 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["error"], "CLI_NOT_INSTALLED")
 
+    def test_round3_adversarial_chaos_zero_traceback_nested_hydrate_and_inner_layers(self) -> None:
+        from chipspec_auditor.cli_bridge import highlight_and_focus_finding
+        from chipspec_auditor.keepout import inspect_region_keepout
+        from chipspec_auditor.models import PourInfo, ProjectSnapshot, TraceSegment
+
+        # 1. Inner copper layers (15, 16, 17, 18) caught by BOTH exact inner layer & Multi-Layer 12 keepout
+        snap_6l = ProjectSnapshot(
+            "board_6l", "/tmp/6l.eprj3", "offline_only",
+            traces=[
+                TraceSegment("t_in1", "DDR_CLK", 15, 100.0, 150.0, 200.0, 150.0, 4.0),
+                TraceSegment("t_in4", "PCIE_TX", 18, 100.0, 160.0, 200.0, 160.0, 4.0),
+            ],
+            pours=[PourInfo("p_in2", "GND", 16, 110.0, 110.0, 190.0, 190.0)],
+        )
+        ko_in15 = inspect_region_keepout(snap_6l, 100.0, 100.0, 200.0, 200.0, [15], zone_id="IN15")
+        self.assertEqual([t["id"] for t in ko_in15["intruding_lines"]], ["t_in1"])
+        ko_ml12 = inspect_region_keepout(snap_6l, 100.0, 100.0, 200.0, 200.0, [12], zone_id="ML12")
+        self.assertEqual(sorted(t["id"] for t in ko_ml12["intruding_lines"]), ["t_in1", "t_in4"])
+        self.assertEqual([p["id"] for p in ko_ml12["intruding_pours"]], ["p_in2"])
+        self.assertTrue(ko_ml12["has_hard_intrusion"])
+
+        # 2. Adversarial inputs: corrupt .epcb2, non-UTF-8 JSON, fake HTML .pdf -> 0 tracebacks, rc=1 & isError=True on failed hydrate
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            corrupt_dir = tdp / "corrupt"
+            (corrupt_dir / "pcb").mkdir(parents=True)
+            corrupt_eprj = corrupt_dir / "corrupt.eprj3"
+            corrupt_eprj.write_text("{", encoding="utf-8")
+            (corrupt_dir / "pcb" / "PCB1.epcb2").write_bytes(
+                b'{"type":"DOCHEAD"}||{"docType":"PCB"}|\n{"type":"COMPONENT","id":"c1"}||{"x":"BAD_NUM","y":null}\n\xff\xfe'
+            )
+            bad_pdf_dir = tdp / "pdfs"
+            bad_pdf_dir.mkdir()
+            (bad_pdf_dir / "FAKE.pdf").write_bytes(b"<html>fake</html>")
+            bad_draft = tdp / "draft.json"
+            bad_draft.write_text(json.dumps({
+                "findings": [{
+                    "task_id": "T1", "status": "PASS", "pdf_id": "FAKE", "datasheet_page": 1,
+                    "quote_anchor": "abc", "datasheet_requirement": "r", "engineering_baseline": None,
+                    "tool_evidence": {"ok": True},
+                }]
+            }), encoding="utf-8")
+
+            # CLI hydrate without --out returns exit code 1 on validation failure
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc_hyd = cli.main(["hydrate", "--draft", str(bad_draft), "--pdf-dir", str(bad_pdf_dir)])
+            self.assertEqual(rc_hyd, 1)
+            self.assertFalse(json.loads(buf.getvalue())["summary"]["validation_passed"])
+
+            # MCP hydrate without out_path returns isError=True on validation failure
+            mcp_resp = handle_jsonrpc_message({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": "hydrate_audit_report", "arguments": {"draft_path": str(bad_draft), "pdf_dir": str(bad_pdf_dir)}},
+            })
+            self.assertIsNotNone(mcp_resp)
+            self.assertTrue(mcp_resp["result"]["isError"])
+
+            # CLI legacy audit on corrupt .epcb2 does not raise uncaught exception
+            buf2 = io.StringIO()
+            with patch("sys.stdout", buf2):
+                rc_aud = cli.main(["audit", "--project", str(corrupt_eprj), "--offline", "--json"])
+            self.assertEqual(rc_aud, 0)
+            self.assertTrue(any("Malformed transform" in w for w in json.loads(buf2.getvalue())["warnings"]))
+
+        # 3. Reused CLI-origin session closes cleanly when keep_session_open=False, while user-origin GUI session is preserved
+        for origin, expect_close in (("cli", True), ("user", False)):
+            calls: list[list[str]] = []
+            proj_p = str(Path("C:/tmp/demo.eprj3").resolve()).replace("\\", "/")
+
+            def fake_run_cli(exe, args, timeout=45):
+                calls.append(args)
+                if args[:2] == ["session", "list"]:
+                    return {"ok": True, "value": [{"sessionId": "sid-1", "status": "alive", "origin": origin, "path": proj_p}]}
+                if args[:1] == ["invoke"] and "getReadyState" in " ".join(args):
+                    return {"ok": True, "value": "ready"}
+                if args[:1] == ["invoke"]:
+                    return {"ok": True, "value": {"ok": True, "pcbUuid": "pcb1", "cleared": True, "highlighted": True, "navigated": True}}
+                return {"ok": True}
+
+            with patch("chipspec_auditor.cli_bridge.detect_cli_executable", return_value={"ok": True, "executable": "lceda-pro"}), \
+                 patch("chipspec_auditor.cli_bridge._run_cli", side_effect=fake_run_cli):
+                res = highlight_and_focus_finding(proj_p, highlight_net="3V3", focus_mil=(10, 20), keep_session_open=False)
+            self.assertTrue(res["ok"])
+            closed = any(a[:2] == ["session", "close"] for a in calls)
+            self.assertEqual(closed, expect_close)
+
 
 if __name__ == "__main__":
     unittest.main()

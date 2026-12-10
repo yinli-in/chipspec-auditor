@@ -63,7 +63,12 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "error": {"code": -32602, "message": "Missing tool 'name' in tools/call params."},
             }
         result = dispatch_tool(tool_name, arguments)
-        is_error = isinstance(result, dict) and (result.get("ok") is False)
+        summary = result.get("summary") if isinstance(result, dict) else None
+        is_error = isinstance(result, dict) and (
+            result.get("ok") is False
+            or result.get("validation_passed") is False
+            or (isinstance(summary, dict) and (summary.get("ok") is False or summary.get("validation_passed") is False))
+        )
         return {
             "jsonrpc": "2.0",
             "id": req_id,

@@ -92,12 +92,14 @@ def enrich_snapshot_with_live_cli(
     # Check if project is already open in an existing session; otherwise open a visible window
     sessions_resp = _run_cli(exe, ["session", "list"], timeout=15)
     existing_sid = None
+    session_origin = None
     created_session = False
     if sessions_resp.get("ok") and isinstance(sessions_resp.get("value"), list):
         for s in sessions_resp["value"]:
             sp = (s.get("path") or "").replace("\\", "/").lower()
             if sp and sp == proj_path.lower() and s.get("status") == "alive":
                 existing_sid = s["sessionId"]
+                session_origin = s.get("origin")
                 break
 
     sid = existing_sid
@@ -108,6 +110,7 @@ def enrich_snapshot_with_live_cli(
             snapshot.warnings.append(f"CLI open failed; staying in offline_only mode: {msg}")
             return snapshot, {"cli_used": False, "reason": msg}
         sid = open_resp["value"]["sessionId"]
+        session_origin = "cli"
         created_session = True
 
     try:
@@ -225,7 +228,7 @@ return { ok: true, components: compOut, highlighted, navigated, drcCount };
             "drc_violations": val.get("drcCount"),
         }
     finally:
-        if created_session and not keep_session_open:
+        if not keep_session_open and (created_session or session_origin == "cli"):
             _run_cli(exe, ["session", "close", "--session", sid, "--destroy"], timeout=15)
 
 
@@ -252,12 +255,14 @@ def highlight_and_focus_finding(
 
     sessions_resp = _run_cli(exe, ["session", "list"], timeout=15)
     sid = None
+    session_origin = None
     created_session = False
     if sessions_resp.get("ok") and isinstance(sessions_resp.get("value"), list):
         for s in sessions_resp["value"]:
             sp = (s.get("path") or "").replace("\\", "/").lower()
             if sp and sp == proj_str.lower() and s.get("status") == "alive":
                 sid = s["sessionId"]
+                session_origin = s.get("origin")
                 break
 
     if not sid:
@@ -269,6 +274,7 @@ def highlight_and_focus_finding(
                 "error": open_resp.get("error", {}).get("message", str(open_resp)),
             }
         sid = open_resp["value"]["sessionId"]
+        session_origin = "cli"
         created_session = True
 
     try:
@@ -327,5 +333,5 @@ return { ok: true, pcbUuid, cleared, highlighted, navigated };
             "focus_mil": list(focus_mil) if focus_mil is not None else None,
         }
     finally:
-        if created_session and not keep_session_open:
+        if not keep_session_open and (created_session or session_origin == "cli"):
             _run_cli(exe, ["session", "close", "--session", sid, "--destroy"], timeout=15)

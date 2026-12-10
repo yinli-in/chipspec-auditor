@@ -88,5 +88,35 @@
       "cross_vendor_pairwise_jaccard": 0.9,
       "notes": "Successfully caught U1 floating EN starving downstream loads and had 0/3 trap false positives; real PUA character finding was fixed in Stage 1 pdf_tools.py."
     }
+  ],
+  "public_open_source_board_generalization": [
+    {
+      "board": "FlipFlopszzz/esp32-weather-station (35 parts, 5 ICs, Chinese+English bookmark-less PDFs + Multi-Layer keepout)",
+      "date": "2026-12-10",
+      "post_fix_flash_cli_calls": 11,
+      "post_fix_codex_cli_calls": 10,
+      "post_fix_verbatim_backfill": "18/18 (100%, 0 failed, 0 honesty errors)",
+      "post_fix_cross_vendor_fail_jaccard": 0.875,
+      "live_cli_pad_max_err_mm": 0.0015,
+      "notes": "Both vendors caught the real SHT30 nRESET tied directly to 3V3 without >=2kOhm series resistor; consecutive dual-highlight left 0 lingering CLI sessions."
+    },
+    {
+      "board": "dfsmhfj/RealPassKeyBand (6-layer, 50 parts, RP2350A 1380p datasheet w/ Buck VREG + TP4056 + W25Q32)",
+      "date": "2026-12-10",
+      "degradation_run_flash": "19/19 validation_passed=true (18 missing/scanned -> UNKNOWN, 0 crashes, 0 hallucinated quotes)",
+      "full_pdf_flash_cli_calls": 33,
+      "full_pdf_codex_cli_calls": 14,
+      "full_pdf_verbatim_backfill": "38/38 (100% across both vendors)",
+      "cross_vendor_fail_jaccard": 0.6667,
+      "notes": "Exposed and fixed 1380p TOC leader-dot false rejection (0.152 -> 0.988), hardware-priority TOC ranking (30 entries), and 4500-char page read limit."
+    },
+    {
+      "board": "easyeda/easyeda-viewer (RA6E2-eprj3, H610-eprj3 1060 parts 6-layer, X86-PC-eprj3 1066 parts) + klxf/STM32Ruler_Demo",
+      "date": "2026-12-10",
+      "bottom_layer_all_angle_max_err_mm": 0.0014,
+      "h610_mcp_inspect_payload_reduction": "786979 B -> 59338 B (-92.5%)",
+      "inner_layers_verified": [15, 16, 17, 18],
+      "adversarial_chaos_tracebacks": 0
+    }
   ]
 }
