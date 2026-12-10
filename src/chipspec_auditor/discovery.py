@@ -13,28 +13,32 @@ from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf
 
 # Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
 POWER_PIN_RE = re.compile(
-    r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|VCC[A-Z0-9_-]*|"
-    r"VDD[A-Z0-9_-]*|AVDD[A-Z0-9_-]*|DVDD[A-Z0-9_-]*|"
-    r"PVDD[A-Z0-9_-]*|VBAT\d*|VBUS\d*|V3|VREF\+?|\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
+    r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|"
+    r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|AVCC|VIN|VOUT)[A-Z0-9_-]*|"
+    r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|"
+    r"\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
     re.I,
 )
-POWER_OUT_PIN_RE = re.compile(r"^(?:V?OUT\d*|SW\d*|LX\d*|PHASE\d*)$", re.I)
-GND_PIN_RE = re.compile(r"^(?:GND(?:[_-][A-Z0-9]+|\d*)|VSS[A-Z0-9_-]*|AGND\d*|DGND\d*|PGND\d*|AVSS\d*|DVSS\d*|EP|PAD)$", re.I)
+POWER_OUT_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:V?OUT\d*|SW\d*|LX\d*|PHASE\d*))$", re.I)
+GND_PIN_RE = re.compile(
+    r"^(?:(?:[A-Z0-9]+_)?(?:GND|VSS|AGND|DGND|PGND|AVSS|DVSS|VREFL)[A-Z0-9_-]*|EP|PAD)$",
+    re.I,
+)
 NC_PIN_RE = re.compile(r"^(?:NC\d*|N/C|DNC)$", re.I)
-RESET_ONLY_RE = re.compile(r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^LRESET#?$|^PERSTB$)", re.I)
+RESET_ONLY_RE = re.compile(r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$)", re.I)
 ENABLE_ONLY_RE = re.compile(r"(?:^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$)", re.I)
 MCU_BOOT_PIN_RE = re.compile(r"(?:BOOT\d+$)", re.I)
 RESET_BOOT_PIN_RE = re.compile(
-    r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^LRESET#?$|^PERSTB$|"
+    r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$|"
     r"^EN(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|BOOT\d+$)",
     re.I,
 )
-DCDC_FB_PIN_RE = re.compile(r"^(?:V?FB\d*|COMP\d*)$", re.I)
-DCDC_SW_PIN_RE = re.compile(r"^(?:SW\d*|LX\d*|PHASE\d*)$", re.I)
+DCDC_FB_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:V?FB\d*|COMP\d*))$", re.I)
+DCDC_SW_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:SW\d*|LX\d*|PHASE\d*))$", re.I)
 DCDC_BOOT_PIN_RE = re.compile(r"^(?:BST\d*|BOOT\d*)$", re.I)
 SIGNAL_OUT_PIN_RE = re.compile(r"(?:^\d*OUT\d*$|OUT\d*$|_OUT$)", re.I)
 ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
-CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XIN|XOUT|CLK)", re.I)
+CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XC?IN|XC?OUT|CLK)", re.I)
 
 
 def _matches_pin_tokens(sname: str, pattern: re.Pattern[str]) -> bool:
@@ -70,49 +74,85 @@ def _is_power_rail_net(net: str) -> bool:
 
 
 def get_net_2hop_subgraph(
-    snapshot: ProjectSnapshot, net_name: str, exclude_designator: str | None = None
+    snapshot: ProjectSnapshot,
+    net_name: str,
+    exclude_designator: str | None = None,
+    *,
+    max_hop1: int = 12,
+    max_hop2_peers: int = 10,
 ) -> dict[str, Any]:
     if not net_name:
         return {"net": "", "hop1": [], "hop2": {}}
     hop1: list[dict[str, Any]] = []
     secondary_nets: set[str] = set()
+    secondary_power_rails: set[str] = set()
 
     for c in snapshot.components:
         if exclude_designator and c.designator == exclude_designator:
             continue
         mp = [pnum for pnum, p in c.pads.items() if p.net == net_name]
         if mp:
+            # Keep other_nets compact (cap at 6 pins for large ICs so 1000-pin CPUs never blow up payloads)
+            other_items = [(pnum, p.net) for pnum, p in c.pads.items() if pnum not in mp and p.net]
+            other_nets = dict(other_items[:6])
+            if len(other_items) > 6:
+                other_nets["_truncated_other_pins"] = f"+{len(other_items) - 6} more"
             hop1.append({
                 "designator": c.designator,
                 "kind": c.kind,
                 "value": c.value_raw,
                 "mfr": c.manufacturer_part,
-                "pads": {pnum: c.pads[pnum].symbol_name or pnum for pnum in mp},
-                "other_nets": {pnum: p.net for pnum, p in c.pads.items() if pnum not in mp},
+                "pads": {pnum: c.pads[pnum].symbol_name or pnum for pnum in mp[:6]},
+                "other_nets": other_nets,
             })
             if len(c.pads) == 2:
                 for p in c.pads.values():
                     if p.net and p.net != net_name and not is_gnd_net(p.net):
-                        secondary_nets.add(p.net)
+                        if _is_power_rail_net(p.net):
+                            secondary_power_rails.add(p.net)
+                        else:
+                            secondary_nets.add(p.net)
 
-    hop2: dict[str, list[dict[str, Any]]] = {}
+    hop2: dict[str, Any] = {}
+    for pnet in sorted(secondary_power_rails):
+        hop2[pnet] = [{"rail_summary": f"Power rail '{pnet}' (global rail peers omitted to prevent payload bloat)"}]
+
     for snet in sorted(secondary_nets):
         peers = []
         for c in snapshot.components:
             mp = [pnum for pnum, p in c.pads.items() if p.net == snet]
             if mp:
+                # Only include matching pads + up to 4 connected neighbor pads (never dump 1700-pin CPUs!)
+                shown_pads = {pnum: f"{c.pads[pnum].symbol_name or pnum}={c.pads[pnum].net}" for pnum in mp[:4]}
+                for pnum, p in c.pads.items():
+                    if pnum not in shown_pads and p.net:
+                        shown_pads[pnum] = f"{p.symbol_name or pnum}={p.net}"
+                        if len(shown_pads) >= 6:
+                            break
                 peers.append({
                     "designator": c.designator,
                     "kind": c.kind,
                     "value": c.value_raw,
-                    "all_nets": {pnum: f"{p.symbol_name or pnum}={p.net}" for pnum, p in c.pads.items()},
+                    "all_nets": shown_pads,
                 })
-        hop2[snet] = peers
-    return {"net": net_name, "hop1": hop1, "hop2": hop2}
+        if len(peers) > max_hop2_peers:
+            hop2[snet] = peers[:max_hop2_peers] + [{"_truncated_peers": f"+{len(peers) - max_hop2_peers} more peers on '{snet}'"}]
+        else:
+            hop2[snet] = peers
+
+    res: dict[str, Any] = {"net": net_name, "hop1": hop1[:max_hop1], "hop2": hop2}
+    if len(hop1) > max_hop1:
+        res["hop1_total"] = len(hop1)
+    return res
 
 
 def find_caps_to_gnd(
-    snapshot: ProjectSnapshot, net_name: str, ref_x: float | None, ref_y: float | None
+    snapshot: ProjectSnapshot,
+    net_name: str,
+    ref_x: float | None,
+    ref_y: float | None,
+    *,
+    max_caps: int = 8,
 ) -> list[dict[str, Any]]:
     if not net_name:
         return []
@@ -139,7 +179,7 @@ def find_caps_to_gnd(
                 "distance_mm": d_mm,
             })
     found.sort(key=lambda x: (x["distance_mm"] is None, x["distance_mm"] if x["distance_mm"] is not None else 1e9))
-    return found
+    return found[:max_caps]
 
 
 def evaluate_power_cap_baseline(caps: list[dict[str, Any]], b: EngineeringBaselines) -> dict[str, Any]:
@@ -281,8 +321,14 @@ def discover_ic_tasks(
                 continue
 
         if RESET_BOOT_PIN_RE.search(sname):
-            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil) if net else []
-            sub = get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}}
+            tied_to_rail = bool(net and _is_power_rail_net(net))
+            # Only collect dedicated RC/reset caps when NOT tied directly to a global power rail
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil) if (net and not tied_to_rail) else []
+            sub = (
+                {"net": net, "rail_summary": f"Tied directly to power rail '{net}' (global rail peers omitted)"}
+                if tied_to_rail
+                else (get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}})
+            )
             entry: dict[str, Any] = {
                 "task_id": f"{ic.designator}_PIN{pnum}_{sname}_CTRL",
                 "category": "control_reset_boot",
@@ -292,7 +338,9 @@ def discover_ic_tasks(
                 "caps_to_gnd": caps,
                 "net_2hop": sub,
             }
-            if RESET_ONLY_RE.search(sname) and caps and caps[0]["distance_mm"] is not None and not _is_power_rail_net(net):
+            if tied_to_rail:
+                entry["tied_to_power_rail"] = net
+            if (RESET_ONLY_RE.search(sname) or ENABLE_ONLY_RE.search(sname)) and caps and caps[0]["distance_mm"] is not None:
                 nearest = caps[0]
                 if nearest["distance_mm"] > b.reset_cap_max_mm:
                     entry["layout_baseline"] = {
@@ -300,7 +348,7 @@ def discover_ic_tasks(
                         "engineering_baseline_mm": b.reset_cap_max_mm,
                         "nearest_mm": nearest["distance_mm"],
                         "baseline_note": (
-                            f"Engineering PCB baseline (NOT a datasheet number): reset cap {nearest['designator']} "
+                            f"Engineering PCB baseline (NOT a datasheet number): reset/RC cap {nearest['designator']} "
                             f"is {nearest['distance_mm']}mm > {b.reset_cap_max_mm}mm. Keep datasheet qualitative text separate."
                         ),
                     }
@@ -365,6 +413,16 @@ def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | 
             "has_datasheet_url": bool(c.datasheet_url),
             "discovered_task_ids": [t["task_id"] for t in tasks],
         })
+    compact_keepouts = []
+    for kz in inspect_all_keepout_zones(snapshot):
+        entry = dict(kz)
+        for list_key in ("intruding_lines", "intruding_vias", "intruding_pours", "pads_in_region"):
+            items = entry.get(list_key, [])
+            if len(items) > 10:
+                entry[f"{list_key}_total"] = len(items)
+                entry[list_key] = items[:10]
+        compact_keepouts.append(entry)
+
     return {
         "board_name": snapshot.project_name,
         "mode": snapshot.mode,
@@ -375,7 +433,7 @@ def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | 
             "note": "Engineering baselines are tool-level layout thresholds and MUST NOT be misattributed to manufacturer datasheets.",
         },
         "ics": ics_overview,
-        "keepout_audits": inspect_all_keepout_zones(snapshot),
+        "keepout_audits": compact_keepouts,
         "warnings": list(snapshot.warnings),
     }
 

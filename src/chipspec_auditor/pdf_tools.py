@@ -11,7 +11,11 @@ _PUA_RE = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\uFEFF]+")
 AUTO_KEYWORDS = [
     "pin", "pinout", "layout", "guideline", "decoupling", "bypass", "capacitor",
     "reset", "nrst", "power", "supply", "output", "open-collector", "open-drain",
-    "pull-up", "pullup", "application", "enable", "引脚", "布局", "指南", "上拉", "开漏", "集电极", "旁路", "电源",
+    "pull-up", "pullup", "application", "enable", "schematic", "reference",
+    "typical", "antenna", "keepout", "pcb",
+    "引脚", "布局", "指南", "上拉", "开漏", "集电极", "旁路", "电源",
+    "原理图", "外围", "典型", "参考", "应用", "电容", "去耦", "滤波",
+    "复位", "天线", "净空", "注意", "靠近", "封装",
 ]
 
 _DEFAULT_UA = (
@@ -145,22 +149,52 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
 
 
 def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 5) -> dict[str, Any]:
-    """Full-text regex search across all pages with PUA glyph sanitization."""
+    """
+    Full-text regex search across all pages with PUA glyph sanitization.
+    If an exact regex yields 0 hits and `query` is a multi-word plain query (e.g. 'bypass capacitor'
+    or '电源 电容'), automatically falls back to same-page ALL-terms AND matching so agents never waste
+    extra round-trips splitting multi-word queries manually.
+    """
     pymupdf = _require_pymupdf()
     pat = re.compile(query, re.I)
     hits: list[dict[str, Any]] = []
+    match_mode = "regex"
+    page_texts: list[str] = []
     with pymupdf.open(pdf_path) as doc:
         total_pages = len(doc)
         for idx in range(total_pages):
             txt = sanitize_pdf_text(doc[idx].get_text())
+            page_texts.append(txt)
             m = pat.search(txt)
-            if m:
+            if m and len(hits) < max_hits:
                 s = max(0, m.start() - 80)
                 e = min(len(txt), m.end() + 180)
                 hits.append({"page": idx + 1, "snippet": txt[s:e].strip()})
-                if len(hits) >= max_hits:
-                    break
-    return {"pdf_id": pdf_id, "query": query, "total_pages": total_pages, "hit_count": len(hits), "hits": hits}
+
+    # Multi-word plain-query fallback: match pages containing all whitespace-separated tokens
+    if not hits and not re.search(r"[|()[\]^$*+?\\]", query):
+        terms = [t.strip() for t in query.split() if t.strip()]
+        if len(terms) >= 2:
+            match_mode = "all_terms_fallback"
+            low_terms = [t.lower() for t in terms]
+            for idx, txt in enumerate(page_texts):
+                low_txt = txt.lower()
+                if all(t in low_txt for t in low_terms):
+                    pos = low_txt.find(low_terms[0])
+                    s = max(0, pos - 80)
+                    e = min(len(txt), pos + 180)
+                    hits.append({"page": idx + 1, "snippet": txt[s:e].strip()})
+                    if len(hits) >= max_hits:
+                        break
+
+    return {
+        "pdf_id": pdf_id,
+        "query": query,
+        "match_mode": match_mode,
+        "total_pages": total_pages,
+        "hit_count": len(hits),
+        "hits": hits,
+    }
 
 
 def read_pdf_pages(pdf_path: Path, pdf_id: str, pages: list[int], max_chars_per_page: int = 2600) -> dict[str, Any]:

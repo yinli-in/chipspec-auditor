@@ -258,6 +258,28 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             idx2 = compact_pdf_toc_index(scanned_pdf, "SCANNED")
             self.assertEqual(idx2.get("warning"), "SCANNED_OR_NO_EXTRACTABLE_TEXT_PDF")
 
+    def test_search_pdf_multiword_all_terms_fallback_and_chinese_keywords(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = Path(td) / "MULTI_TERM.pdf"
+            with pymupdf.open() as doc:
+                p1 = doc.new_page()
+                p1.insert_text((54, 60), "Cover page only.")
+                p2 = doc.new_page()
+                p2.insert_text((54, 60), "Power supply bypass ceramic capacitor must be placed close to VDD33 pin.")
+                doc.set_toc([[1, "外围设计原理图", 2]])
+                doc.save(pdf_path)
+
+            # Chinese schematic TOC title now matches AUTO_KEYWORDS
+            toc = compact_pdf_toc_index(pdf_path, "MULTI_TERM")
+            self.assertEqual(len(toc["toc_matches"]), 1)
+            self.assertEqual(toc["toc_matches"][0]["page"], 2)
+
+            # Multi-word non-adjacent query falls back to same-page ALL-terms match instead of returning 0 hits
+            srch = search_pdf_pages(pdf_path, "MULTI_TERM", "bypass capacitor")
+            self.assertEqual(srch["hit_count"], 1)
+            self.assertEqual(srch["match_mode"], "all_terms_fallback")
+            self.assertEqual(srch["hits"][0]["page"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

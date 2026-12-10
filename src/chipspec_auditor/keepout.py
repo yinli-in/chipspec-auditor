@@ -129,6 +129,11 @@ def inspect_region_keepout(
                     "pos_mil": [pad.x_mil, pad.y_mil],
                 })
 
+    has_hard_intrusion = bool(
+        intruding_lines
+        or intruding_vias
+        or any(not p.get("is_outer_pour_boundary_only") for p in intruding_pours)
+    )
     return {
         "zone_id": zone_id,
         "description": description,
@@ -136,6 +141,7 @@ def inspect_region_keepout(
         "multi_layer_expanded": MULTI_LAYER_ID in layer_set,
         "prohibit_types": sorted(ptypes),
         "region_mil": [rx1, ry1, rx2, ry2],
+        "has_hard_intrusion": has_hard_intrusion,
         "intruding_lines": intruding_lines,
         "intruding_vias": intruding_vias,
         "intruding_pours": intruding_pours,

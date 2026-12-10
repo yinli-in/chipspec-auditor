@@ -47,11 +47,39 @@ description: >-
   - **CLI**: `PYTHONPATH=src python -m chipspec_auditor inspect-ic --project "..." --designators U1,U6,U7,U9 --pdf-dir "..."`
 
 ### 第 3 步：按需精准翻阅原厂手册 PDF
-- 先看上一步返回的 `deduplicated_pdf_toc_index`，再针对具体疑点调用 `search_pdf_pages` 与**多页批量读取** `read_pdf_pages(pdf_dir, pdf_id, pages=[17, 19, 20])`（自动清洗 `\uE000-\uF8FF` PDF 私用区不可见字符）。
-- 若需扫描自定义净空区域，调用 `inspect_region_keepout`。
+- 先看上一步返回的 `deduplicated_pdf_toc_index`（有书签看 `toc_matches`，无书签看 `toc_fallback_keyword_pages`；若出现 `warning: "SCANNED_OR_NO_EXTRACTABLE_TEXT_PDF"` 或缺少 PDF 文件，则对应 IC 直接优雅降级为 `UNKNOWN`，`pdf_id: null`，严禁编造引文）。
+- 按需精准检索与**单次多页批量读取**（自动清洗 `\uE000-\uF8FF` 不可见字符，多词搜索自动支持同页全词回退）：
+  - **MCP**: `search_pdf_pages(pdf_dir, pdf_id, query)` / `read_pdf_pages(pdf_dir, pdf_id, pages=[17, 19, 20])`
+  - **CLI**:
+    ```bash
+    PYTHONPATH=src python -m chipspec_auditor search-pdf --pdf-dir "<pdf_dir>" --pdf-id "<pdf_id>" --query "decoupling capacitor"
+    PYTHONPATH=src python -m chipspec_auditor read-pdf --pdf-dir "<pdf_dir>" --pdf-id "<pdf_id>" --pages 8,9,22
+    ```
+- 若需扫描自定义净空区域，调用 `inspect_region_keepout`（CLI: `keepout --project ... --x1 ... --y1 ... --x2 ... --y2 ... --layers 1,2`）。注意 `has_hard_intrusion: false` 且铺铜标为 `is_outer_pour_boundary_only: true` 时仅代表整板铺铜外框覆盖，勿盲目误报。
 
 ### 第 4 步：三栏校验与 PDF 原文代码回填（必跑门禁）
-- 将全部结论按三栏结构写入报告草稿 JSON，调用 `hydrate_audit_report(draft_path, pdf_dir, out_path)`（CLI: `hydrate --draft ... --pdf-dir ... --out ...`）。
+- 将全部结论按以下**标准三栏草稿 JSON 结构**写入文件：
+  ```json
+  {
+    "board_name": "board_name",
+    "findings": [
+      {
+        "task_id": "U1_PIN5_OUT_DECOUPLING",
+        "status": "PASS | FAIL | NOT_IN_DATASHEET | UNKNOWN",
+        "pdf_id": "CHIP_PDF_ID_OR_NULL",
+        "datasheet_page": 8,
+        "quote_anchor": "short exact phrase copied from read-pdf output (or null)",
+        "datasheet_requirement": "What the datasheet actually says (NEVER put 5.0mm tool baseline here)",
+        "engineering_baseline": {"metric": "local_decoupling_max_mm", "limit_mm": 5.0, "source": "tool_engineering_baseline"},
+        "tool_evidence": {"nearest_cap": "C2", "distance_mm": 8.2, "flag": "EXCEEDS_BASELINE"},
+        "reasoning": "Keep datasheet wording and tool engineering baseline strictly separate."
+      }
+    ]
+  }
+  ```
+- 调用校验与回填门禁：
+  - **MCP**: `hydrate_audit_report(draft_path, pdf_dir, out_path)`
+  - **CLI**: `PYTHONPATH=src python -m chipspec_auditor hydrate --draft "<draft.json>" --pdf-dir "<pdf_dir>" --out "<final.json>"`
 - 确认 `validation_passed == true`、`failed == 0`、`schema_errors == []`、`honesty_errors == []` 后再输出最终报告。
 
 ### 第 5 步：EDA 画布高亮定位 → 改后毫米级复检闭环

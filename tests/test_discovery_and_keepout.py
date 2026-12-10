@@ -345,6 +345,85 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
         ctx2 = inspect_ic_context(snap2, ["U1"])
         u1_nreset = next(t for t in ctx2["ics"][0]["discovered_tasks"] if t["task_id"] == "U1_PIN6_nRESET_CTRL")
         self.assertNotIn("layout_baseline", u1_nreset)
+        self.assertEqual(u1_nreset["caps_to_gnd"], [])
+        self.assertEqual(u1_nreset["tied_to_power_rail"], "+3.3VA")
+
+    def test_bottom_layer_y_mirror_canvas_origin_imported_symbols_and_cbb_ranking(self) -> None:
+        """Regression for live lceda-pro Bottom Layer (0/90/180/270 deg), CANVAS origin, NAME/NUMBER pins, and CBB vs PCB ranking."""
+        from chipspec_auditor.eprj3_parser import _transform_local_pad
+
+        # 1. Exact Bottom Layer (layer=2) Y-mirror then +angle rotation verified against live lceda-pro 4.1.126:
+        # LDO1: cx=4599.6245, cy=-2800, angle=90, layer=2, local=(-37.4, -45.42) -> live (4554.2, -2837.4)
+        ax, ay = _transform_local_pad(4599.6245, -2800.0, 90.0, 2, -37.4, -45.42)
+        self.assertAlmostEqual(ax, 4554.2045, places=3)
+        self.assertAlmostEqual(ay, -2837.4, places=3)
+        # H3 (angle=0, layer=2): local=(+1950, 0) -> live (+1950, 0), NOT -1950!
+        hx, hy = _transform_local_pad(2952.7559, 100.0, 0.0, 2, 1950.0, 0.0)
+        self.assertAlmostEqual(hx, 4902.7559, places=3)
+        self.assertAlmostEqual(hy, 100.0, places=3)
+        # R8 (angle=180, layer=2): local=(-17.04, 0) -> live (+17.04, 0)
+        rx, ry = _transform_local_pad(4604.6245, -2680.0, 180.0, 2, -17.04, 0.0)
+        self.assertAlmostEqual(rx, 4621.6645, places=3)
+        self.assertAlmostEqual(ry, -2680.0, places=3)
+
+        # 2. CANVAS origin subtraction + Altium/OrCAD NAME/NUMBER symbol keys + CBB1.epcb2 vs PCB1.epcb2 ranking
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "deep_proj"
+            (proj / "pcb").mkdir(parents=True)
+            eprj = proj / "deep_proj.eprj3"
+            eprj.write_text("{}", encoding="utf-8")
+            # Tiny CBB1.epcb2 must be ranked AFTER larger PCB1.epcb2
+            (proj / "pcb" / "CBB1.epcb2").write_text('{"type":"DOCHEAD"}||{"docType":"PCB"}|\n', encoding="utf-8")
+            epcb_lines = [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"DEVICE","uuid":"d1"}|',
+                '{"type":"META","ticket":2}||{"title":"ALC662","attributes":{"Manufacturer Part":"ALC662","Footprint":"fp1"}}|',
+                '{"type":"DOCHEAD","ticket":3}||{"docType":"FOOTPRINT","uuid":"fp1"}|',
+                '{"type":"CANVAS","ticket":4}||{"originX":16.7323,"originY":0}|',
+                '{"type":"META","ticket":5}||{"title":"C0402"}|',
+                '{"type":"PAD","ticket":6,"id":"p1"}||{"num":"1","centerX":0.0,"centerY":0.0,"layerId":1}|',
+                '{"type":"PAD","ticket":7,"id":"p2"}||{"num":"2","centerX":33.4646,"centerY":0.0,"layerId":1}|',
+                '{"type":"DOCHEAD","ticket":8}||{"docType":"SYMBOL","uuid":"s1"}|',
+                '{"type":"META","ticket":9}||{"title":"ALC662"}|',
+                '{"type":"PIN","ticket":10,"id":"sp1"}||{}|',
+                '{"type":"ATTR","ticket":11,"id":"sa1"}||{"parentId":"sp1","key":"NUMBER","value":"1"}|',
+                '{"type":"ATTR","ticket":12,"id":"sa2"}||{"parentId":"sp1","key":"NAME","value":"DVDD"}|',
+                '{"type":"DOCHEAD","ticket":13}||{"docType":"PCB","uuid":"pcb1"}|',
+                '{"type":"COMPONENT","ticket":14,"id":"c1"}||{"x":100.0,"y":200.0,"angle":90,"layerId":1}|',
+                '{"type":"ATTR","ticket":15,"id":"ca1"}||{"parentId":"c1","key":"Designator","value":"AU1"}|',
+                '{"type":"ATTR","ticket":16,"id":"ca2"}||{"parentId":"c1","key":"Device","value":"d1"}|',
+                '{"type":"ATTR","ticket":17,"id":"ca3"}||{"parentId":"c1","key":"Symbol","value":"s1"}|',
+                '{"type":"PAD_NET","ticket":18,"id":"[\\"PAD_NET\\",\\"c1\\",\\"1\\"]"}||{"padNet":"+3.3VD"}|',
+                '{"type":"PAD_NET","ticket":19,"id":"[\\"PAD_NET\\",\\"c1\\",\\"2\\"]"}||{"padNet":"GND"}|',
+            ]
+            (proj / "pcb" / "PCB1.epcb2").write_text("\n".join(epcb_lines) + "\n", encoding="utf-8")
+            snap = parse_eprj3_offline(eprj)
+            au1 = next(c for c in snap.components if c.designator == "AU1")
+            # NAME/NUMBER symbol keys resolved cleanly
+            self.assertEqual(au1.pads["1"].symbol_name, "DVDD")
+            # CANVAS originX=16.7323 subtracted -> local pad 2 = (+16.7323, 0), rotated 90 deg -> (100.0, 216.732)
+            self.assertAlmostEqual(au1.pads["2"].x_mil, 100.0, places=2)
+            self.assertAlmostEqual(au1.pads["2"].y_mil, 216.732, places=2)
+
+    def test_en_rc_cap_emits_layout_baseline_and_keepout_has_hard_intrusion_flag(self) -> None:
+        # ESP32 EN pin with dedicated RC delay cap C3 @ 21.34mm emits EXCEEDS_BASELINE
+        u1 = ComponentInfo(
+            "u1", "U1", kind="IC",
+            pads={"3": PadInfo("3", "EN_RC", 0.0, 0.0, 1, "cli_rotated", symbol_name="EN")},
+        )
+        c3 = _cap("C3", "1uF", "EN_RC", "GND", 840.0, 0.0)  # 21.34mm
+        snap = ProjectSnapshot(
+            "rc_en", "/tmp/rc.eprj3", "offline_only",
+            components=[u1, c3],
+            pours=[PourInfo("board_gnd", "GND", 1, 0.0, 0.0, 2500.0, 2500.0)],
+        )
+        ctx = inspect_ic_context(snap, ["U1"])
+        en_task = ctx["ics"][0]["discovered_tasks"][0]
+        self.assertEqual(en_task["layout_baseline"]["deterministic_layout_flag"], "EXCEEDS_BASELINE")
+
+        # Keepout with ONLY board-wide outer pour boundary has has_hard_intrusion == False
+        ko = inspect_region_keepout(snap, 100.0, 100.0, 200.0, 200.0, [12], zone_id="ANT", prohibit_types=["TRACK", "COPPER"])
+        self.assertFalse(ko["has_hard_intrusion"])
+        self.assertTrue(ko["intruding_pours"][0]["is_outer_pour_boundary_only"])
 
     def test_keepout_multilayer_12_expansion_and_prohibit_type_filtering(self) -> None:
         snap = ProjectSnapshot(

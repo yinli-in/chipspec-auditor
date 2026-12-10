@@ -66,7 +66,7 @@ def _extract_value_raw(dev_attrs: dict[str, Any], comp_attrs: dict[str, Any]) ->
 
 
 _CONN_DESIGNATOR_RE = re.compile(
-    r"^(?:USB|CN|CON|CONN|J|P|H|SATA|DIMM|HDMI|DP|VGA|RJ|LAN|AUDIO|FAUDIO|DEBUG|DBG|FPC|SIM|SD|TF|BAT|PWR|DC|JACK)\d*",
+    r"^(?:USB|CN|CON|CONN|J|P|H|SATA|DIMM|HDMI|DP|VGA|RJ|LAN|AUDIO|FAUDIO|DEBUG|DBG|FPC|SIM|SD|TF|BAT|PWR|ATXPWR|DC|JACK|JTAG|SWD)\d*",
     re.I,
 )
 _MECH_CONN_ONLY_KEYWORDS = (
@@ -140,8 +140,8 @@ def _extract_symbol_pin_map(doc: dict[str, Any]) -> tuple[str, str, dict[str, st
                 pin_attrs.setdefault(parent_id, {})[str(payload.get("key", ""))] = str(payload.get("value", ""))
     pin_map: dict[str, str] = {}
     for attrs in pin_attrs.values():
-        pnum = attrs.get("Pin Number", "").strip()
-        pname = attrs.get("Pin Name", "").strip()
+        pnum = (attrs.get("Pin Number") or attrs.get("NUMBER") or "").strip()
+        pname = (attrs.get("Pin Name") or attrs.get("NAME") or "").strip()
         if pnum and pname:
             pin_map[pnum] = pname
     return uuid, title, pin_map
@@ -201,12 +201,14 @@ def _transform_local_pad(
     lx: float,
     ly: float,
 ) -> tuple[float, float]:
-    mx = -lx if layer_id == 2 else lx
+    # Verified empirically against live lceda-pro 4.1.126 across layer=2 angles 0/90/180/270 deg:
+    # flipping a component to Bottom Layer (layerId==2) mirrors local Y (my = -ly), then rotates by +angle.
+    my = -ly if layer_id == 2 else ly
     rad = math.radians(angle_deg)
     cos_a = math.cos(rad)
     sin_a = math.sin(rad)
-    ax = cx + mx * cos_a - ly * sin_a
-    ay = cy + mx * sin_a + ly * cos_a
+    ax = cx + lx * cos_a - my * sin_a
+    ay = cy + lx * sin_a + my * cos_a
     return ax, ay
 
 
@@ -363,9 +365,14 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
         snapshot.warnings.append(f"No .epcb2 file found under {proj_dir / 'pcb'}")
         return snapshot
 
-    pcb_file = pcb_files[0]
+    # Prefer non-CBB main PCB files, breaking ties by largest file size (avoids picking tiny CBB1.epcb2 stubs!)
+    pcb_files_ranked = sorted(
+        pcb_files,
+        key=lambda f: (f.stem.upper().startswith("CBB"), -f.stat().st_size, f.name.lower()),
+    )
+    pcb_file = pcb_files_ranked[0]
     if len(pcb_files) > 1:
-        snapshot.warnings.append(f"Multiple .epcb2 files found; auditing the first one: {pcb_file.name}")
+        snapshot.warnings.append(f"Multiple .epcb2 files found; auditing main PCB: {pcb_file.name}")
 
     docs = _parse_e2_stream(pcb_file)
     devices: dict[str, dict[str, Any]] = {}
@@ -391,19 +398,29 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 symbols_by_title.setdefault(title, {}).update(pin_map)
         elif dt == "FOOTPRINT":
             title = ""
-            pads: dict[str, tuple[float, float, int]] = {}
+            origin_x = 0.0
+            origin_y = 0.0
+            raw_fp_pads: list[tuple[str, float, float, int]] = []
             for head, payload in doc["records"]:
                 t = head.get("type")
-                if t == "META":
+                if t == "CANVAS":
+                    origin_x = float(payload.get("originX", 0.0) or 0.0)
+                    origin_y = float(payload.get("originY", 0.0) or 0.0)
+                elif t == "META":
                     title = str(payload.get("title", ""))
                 elif t == "PAD":
                     pnum = str(payload.get("num", ""))
                     if pnum:
-                        pads[pnum] = (
+                        raw_fp_pads.append((
+                            pnum,
                             float(payload.get("centerX", 0.0)),
                             float(payload.get("centerY", 0.0)),
                             int(payload.get("layerId", 1) or 1),
-                        )
+                        ))
+            pads: dict[str, tuple[float, float, int]] = {
+                pnum: (px - origin_x, py - origin_y, play)
+                for pnum, px, py, play in raw_fp_pads
+            }
             footprints[uuid] = {"title": title, "pads": pads}
         elif dt == "PCB":
             pcb_main = doc
