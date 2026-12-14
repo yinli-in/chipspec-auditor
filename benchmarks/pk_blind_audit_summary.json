@@ -194,6 +194,24 @@
       "hell_board_cross_vendor_agreement": "9/9 (100.0% exact status match, FAIL Jaccard = 1.000, 12/12 verbatim quotes verified, 0 false positives)",
       "clean_venv_wheel_install_no_pythonpath": "PASS (50/50 unit tests in 3.53s + validate-specs + list-tools=11 + render-report)",
       "notes": "Round 8 exposed and fixed: 2D spatial grid acceleration for keepouts + O(N) cached net-index for discovery/diff, multi-unit schematic symbol merging (U1.1/U1.2/U1A) & angle/rotation fallback (37.5 deg @ -50000mil), VCC-shorted-to-GND detection, multi-hop DNP terminator traversal across chokes+series-R, password-locked PDF graceful degradation, hyphenated line-break rejoining, NFKC fullwidth value parsing, ReDoS nested-quantifier guard, atomic temp+os.replace PDF cache write, HTML/MD zero-XSS & table-escape hardening, and MCP 32 MiB anti-OOM frame cap."
+    },
+    {
+      "board": "Round 9 Red-Team Security + Anti-Cheat + Live lceda-pro 4.1.128 Edge + dreamnotenough/wish2board B43 (RS-232 MAX3232 Charge-Pump + CAN + I2C Gateway, 41 parts, 6 ICs, 23 tasks)",
+      "date": "2026-12-14",
+      "redteam_defenses_verified": {
+        "ssrf_and_protocol_blocking": "PASS (file://, ftp://, 127.0.0.1, ::1, 169.254.169.254, private nets + redirect re-check + 64 MiB cap)",
+        "pdf_path_traversal_blocking": "PASS (../ and ..\\ rejected across search, read, fetch, inspect-ic, hydrate)",
+        "zip_bomb_and_recursion_stack": "PASS (140 MiB .epro2 Zip-Bomb blocked at 128 MiB streaming cap; 2,000-level nested path handled iteratively)",
+        "hydrator_anti_cheat": "PASS (short trivial anchors <8 alnum/<4 CJK, 0.5cm/200mil/<5mm variants, duplicate task_id, bool/float/<=0 pages all blocked)",
+        "live_lceda_pro_4_1_128_edge": "PASS (.epro2/NaN graceful degrade, nonexistent net -> net_exists_on_pcb=false + NET_NOT_FOUND_ON_PCB, extreme coords [-999999,999999], 0 alive sessions)"
+      },
+      "b43_rs232_can_dual_vendor_e2e": {
+        "gemini_flash": {"cli_calls": 15, "verified_quotes": "22/22", "failed_quotes": 0, "status_counts": {"PASS": 19, "FAIL": 2, "NOT_IN_DATASHEET": 1, "UNKNOWN": 1}, "rendered_html_bytes": 37855, "rendered_md_bytes": 16063},
+        "openai_codex_cli": {"cli_calls": 17, "verified_quotes": "23/23", "failed_quotes": 0, "status_counts": {"PASS": 19, "FAIL": 0, "NOT_IN_DATASHEET": 4}, "rendered_html_bytes": 31216, "rendered_md_bytes": 12118}
+      },
+      "b43_combined_verbatim_backfill_under_anti_cheat": "45/45 (100%, 0 false rejections, 0 schema/honesty errors)",
+      "clean_venv_wheel_install_no_pythonpath": "PASS (53/53 unit tests in 3.62s + validate-specs + list-tools=11 + render-report)",
+      "notes": "Round 9 exposed and fixed SSRF/file:// read, PDF path traversal, .epro2 Zip Bomb, 2000-nested RecursionError, hydrator anti-cheat loopholes (1-char anchor, bool/float page, duplicate task_id, 0.5cm/200mil variants), live lceda-pro nonexistent-net false highlighted=true & error-path session leak, and added universal charge-pump flying-cap (C1P/C1N, C2P/C2N) + VP/VN storage-cap discovery for RS-232/gate-driver/bias-pump ICs."
     }
   ]
 }

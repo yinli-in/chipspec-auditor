@@ -8,14 +8,14 @@ from typing import Any
 
 from .keepout import inspect_all_keepout_zones
 from .models import ComponentInfo, ProjectSnapshot
-from .pdf_tools import compact_pdf_toc_index
+from .pdf_tools import compact_pdf_toc_index, resolve_safe_pdf_path
 from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf, parse_resistance_ohm
 
 # Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
 POWER_PIN_RE = re.compile(
     r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|"
     r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|VDDPST|AVCC|PVCC|VIN|VOUT|VIO)[A-Z0-9_-]*|"
-    r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|PVCC[A-Z0-9_-]*|VM\d*|VBB\d*|VPWR\d*|VCP\d*|VS\+?|V\+|VPOS|"
+    r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|PVCC[A-Z0-9_-]*|VM\d*|VBB\d*|VPWR\d*|VCP\d*|VS\+?|V\+|V-|VP|VN|VPOS|VNEG|"
     r"VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|AREF\d*|DACVREF|ADCVREF|VREF_[A-Z0-9]+|"
     r"\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
     re.I,
@@ -819,6 +819,50 @@ def discover_ic_tasks(
             tasks.append(bus_task)
             break
 
+    # Charge-pump flying capacitor pairs (e.g. RS-232 MAX3232 C1+/C1-, C2+/C2-, C1P/C1N, C2P/C2N, gate-driver CP1/CP2)
+    cp_pin_map: dict[str, tuple[str, Any]] = {}
+    for pnum, pad in ic.pads.items():
+        sn = _clean_pin_name(pad.symbol_name or "").upper()
+        if sn in ("C1+", "C1-", "C2+", "C2-", "C1P", "C1N", "C2P", "C2N", "CP1+", "CP1-", "CP2+", "CP2-", "CAP+", "CAP-"):
+            cp_pin_map[sn] = (pnum, pad)
+    for k_pos, k_neg, cp_label in (
+        ("C1+", "C1-", "CP1"), ("C1P", "C1N", "CP1"), ("CP1+", "CP1-", "CP1"),
+        ("C2+", "C2-", "CP2"), ("C2P", "C2N", "CP2"), ("CP2+", "CP2-", "CP2"),
+        ("CAP+", "CAP-", "CP"),
+    ):
+        if k_pos in cp_pin_map and k_neg in cp_pin_map:
+            p_pos, pad_pos = cp_pin_map[k_pos]
+            p_neg, pad_neg = cp_pin_map[k_neg]
+            n_pos, n_neg = pad_pos.net.strip(), pad_neg.net.strip()
+            caps_between: list[dict[str, Any]] = []
+            dnp_between: list[str] = []
+            if n_pos and n_neg and n_pos != n_neg:
+                caps_idx = _get_net_index(snapshot)["caps_by_net"]
+                for c_cap in caps_idx.get(n_pos, ()):
+                    p_vals = list(c_cap.pads.values())
+                    nets_c = {p_vals[0].net, p_vals[1].net}
+                    if nets_c == {n_pos, n_neg}:
+                        if c_cap.dnp:
+                            dnp_between.append(f"{c_cap.designator}({c_cap.value_raw or 'DNP'})")
+                        else:
+                            caps_between.append({
+                                "designator": c_cap.designator,
+                                "value": c_cap.value_raw,
+                                "cap_uf": parse_capacitance_uf(c_cap.value_raw),
+                            })
+            cp_flag = "FLYING_CAP_PRESENT" if caps_between else "MISSING_FLYING_CAP"
+            cp_entry: dict[str, Any] = {
+                "task_id": f"{ic.designator}_{cp_label}_CHARGE_PUMP_CAP",
+                "category": "charge_pump_flying_cap",
+                "pos_pin": f"Pin {p_pos}({k_pos})={n_pos}",
+                "neg_pin": f"Pin {p_neg}({k_neg})={n_neg}",
+                "flying_caps_between_pair": caps_between,
+                "deterministic_cp_flag": cp_flag,
+            }
+            if dnp_between:
+                cp_entry["excluded_dnp_caps"] = dnp_between
+            tasks.append(cp_entry)
+
     # Active crystal oscillator pair (OSC_IN/OSC_OUT, XI/XO, XTAL1/XTAL2, XIN/XOUT)
     xtal_pin_map: dict[str, tuple[str, Any]] = {}
     for pnum, pad in ic.pads.items():
@@ -1237,13 +1281,17 @@ def inspect_ic_context(
             continue
         pid = ic.pdf_id
         if pid and pid not in pdf_indices and pdf_dir is not None:
-            pdf_file = pdf_dir / f"{pid}.pdf"
-            if pdf_file.exists():
+            try:
+                pdf_file = resolve_safe_pdf_path(pdf_dir, pid)
+            except ValueError as exc:
+                pdf_indices[pid] = {"pdf_id": pid, "warning": "INVALID_PDF_ID", "error": str(exc)}
+                pdf_file = None
+            if pdf_file is not None and pdf_file.exists():
                 try:
                     pdf_indices[pid] = compact_pdf_toc_index(pdf_file, pid)
                 except Exception as exc:
                     pdf_indices[pid] = {"pdf_id": pid, "error": str(exc)}
-            else:
+            elif pdf_file is not None:
                 pdf_indices[pid] = {
                     "pdf_id": pid,
                     "warning": "MISSING_PDF",

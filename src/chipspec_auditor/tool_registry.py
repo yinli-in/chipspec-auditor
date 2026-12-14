@@ -13,7 +13,7 @@ from .discovery import (
 )
 from .eprj3_parser import parse_eprj3_offline
 from .keepout import diff_audit_reports, inspect_region_keepout
-from .pdf_tools import fetch_datasheet_pdf, read_pdf_pages, search_pdf_pages
+from .pdf_tools import fetch_datasheet_pdf, read_pdf_pages, resolve_safe_pdf_path, search_pdf_pages
 from .report_hydrator import hydrate_audit_report, hydrate_report_file
 from .report_renderer import render_audit_report_file, render_html_report, render_markdown_report
 
@@ -286,19 +286,19 @@ def _handle_inspect_region_keepout(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_fetch_and_cache_datasheet(args: dict[str, Any]) -> dict[str, Any]:
-    dest = Path(args["pdf_dir"]) / f"{args['pdf_id']}.pdf"
+    dest = resolve_safe_pdf_path(Path(args["pdf_dir"]), str(args["pdf_id"]))
     return fetch_datasheet_pdf(str(args["url"]), dest, timeout=int(args.get("timeout", 20)))
 
 
 def _handle_search_pdf_pages(args: dict[str, Any]) -> dict[str, Any]:
-    pdf_path = Path(args["pdf_dir"]) / f"{args['pdf_id']}.pdf"
+    pdf_path = resolve_safe_pdf_path(Path(args["pdf_dir"]), str(args["pdf_id"]))
     if not pdf_path.exists():
         return {"ok": False, "error": f"PDF not found: {pdf_path}"}
     return search_pdf_pages(pdf_path, str(args["pdf_id"]), str(args["query"]), max_hits=int(args.get("max_hits", 10)))
 
 
 def _handle_read_pdf_pages(args: dict[str, Any]) -> dict[str, Any]:
-    pdf_path = Path(args["pdf_dir"]) / f"{args['pdf_id']}.pdf"
+    pdf_path = resolve_safe_pdf_path(Path(args["pdf_dir"]), str(args["pdf_id"]))
     if not pdf_path.exists():
         return {"ok": False, "error": f"PDF not found: {pdf_path}"}
     pages = [int(p) for p in args["pages"]]

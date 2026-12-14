@@ -658,6 +658,70 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
                 resp = json.loads(proc.stdout.decode("utf-8").strip())
                 self.assertEqual(resp["error"]["code"], -32700)
 
+    def test_round9_tool_registry_traversal_and_cli_bridge_edge_cases(self) -> None:
+        """Round 9: Tool registry blocks PDF path traversal & SSRF, and cli_bridge degrades .epro2/NaN/timeout cleanly with session cleanup."""
+        from chipspec_auditor.cli_bridge import enrich_snapshot_with_live_cli, highlight_and_focus_finding
+        from chipspec_auditor.models import ProjectSnapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pdf_dir = tdp / "pdfs"
+            pdf_dir.mkdir()
+            (tdp / "OUTSIDE.pdf").write_bytes((REPO_ROOT / "examples" / "sample_pdfs" / "SAMPLE_TLV75733.pdf").read_bytes())
+
+            # Path traversal blocked across search, read, fetch
+            r_s = dispatch_tool("search_pdf_pages", {"pdf_dir": str(pdf_dir), "pdf_id": "../OUTSIDE", "query": "capacitor"})
+            self.assertFalse(r_s.get("ok"))
+            self.assertIn("INVALID_PDF_ID", r_s.get("error", ""))
+            r_r = dispatch_tool("read_pdf_pages", {"pdf_dir": str(pdf_dir), "pdf_id": "..\\OUTSIDE", "pages": [1]})
+            self.assertFalse(r_r.get("ok"))
+            self.assertIn("INVALID_PDF_ID", r_r.get("error", ""))
+            r_f = dispatch_tool("fetch_and_cache_datasheet", {"url": "file:///C:/Windows/win.ini", "pdf_dir": str(pdf_dir), "pdf_id": "WIN"})
+            self.assertFalse(r_f.get("ok"))
+            self.assertIn("SSRF_BLOCKED", r_f.get("error", ""))
+
+            # cli_bridge graceful degradation on .epro2, .json, and NaN coordinates
+            ep2 = tdp / "board.epro2"
+            ep2.write_bytes(b"PK\x03\x04dummy")
+            r_ep2 = highlight_and_focus_finding(ep2, highlight_net="GND", focus_mil=(0.0, 0.0))
+            self.assertFalse(r_ep2["ok"])
+            self.assertIn("UNSUPPORTED_LIVE_CLI_FORMAT", r_ep2["error"])
+
+            snap_ep2 = ProjectSnapshot("b", str(ep2), "offline_only")
+            _, meta = enrich_snapshot_with_live_cli(snap_ep2)
+            self.assertFalse(meta["cli_used"])
+            self.assertIn("UNSUPPORTED_LIVE_CLI_FORMAT", meta["reason"])
+
+            eprj = tdp / "board.eprj3"
+            eprj.write_text("{}", encoding="utf-8")
+            r_nan = highlight_and_focus_finding(eprj, focus_mil=(float("nan"), 0.0))
+            self.assertFalse(r_nan["ok"])
+            self.assertIn("INVALID_COORDINATES", r_nan["error"])
+
+            # Simulated CLI invoke timeout MUST still destroy newly created session in finally block!
+            cli_calls: list[list[str]] = []
+
+            def _fake_run(exe: str, args: list[str], timeout: int = 45):
+                cli_calls.append(args)
+                if args[:2] == ["session", "list"]:
+                    return {"ok": True, "value": []}
+                if args[:1] == ["open"]:
+                    return {"ok": True, "value": {"sessionId": "sid_timeout_test"}}
+                if args[:1] == ["invoke"] and "getReadyState" in " ".join(args):
+                    return {"ok": True, "value": "ready"}
+                if args[:1] == ["invoke"]:
+                    return {"ok": False, "error": {"code": "TIMEOUT", "message": "CLI timed out after 45s"}}
+                return {"ok": True}
+
+            with patch("chipspec_auditor.cli_bridge.detect_cli_executable", return_value={"ok": True, "executable": "lceda-pro"}):
+                with patch("chipspec_auditor.cli_bridge._run_cli", side_effect=_fake_run):
+                    r_to = highlight_and_focus_finding(eprj, highlight_net="V33", keep_session_open=True)
+            self.assertFalse(r_to["ok"])
+            self.assertTrue(
+                any(c[:4] == ["session", "close", "--session", "sid_timeout_test"] and "--destroy" in c for c in cli_calls),
+                msg=f"Expected session close --destroy on timeout! Calls: {cli_calls}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

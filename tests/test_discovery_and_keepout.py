@@ -1222,6 +1222,55 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
             self.assertEqual(res["intruding_lines"], direct["intruding_lines"])
             self.assertEqual(res["has_hard_intrusion"], direct["has_hard_intrusion"])
 
+    def test_round9_zipbomb_recursion_stack_and_charge_pump_caps(self) -> None:
+        """Round 9: .epro2 Zip-Bomb 128 MiB streaming cap, 2,000-nested path stack safety, and charge-pump C1P/C1N/VP/VN discovery."""
+        import zipfile
+        from chipspec_auditor.eprj3_parser import _bbox_from_path
+
+        # 1. Zip Bomb blocked cleanly without OOM
+        with tempfile.TemporaryDirectory() as td:
+            bomb_p = Path(td) / "bomb.epro2"
+            with zipfile.ZipFile(bomb_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("huge.epru", " " * (135 * 1024 * 1024))
+            with self.assertRaises(ValueError) as ctx_err:
+                parse_eprj3_offline(bomb_p)
+            self.assertIn("ZIP_BOMB_REJECTED", str(ctx_err.exception))
+
+        # 2. 2,000-level deeply nested path array must NOT raise RecursionError
+        nested: object = [10, 20, "L", 30, 40]
+        for _ in range(2000):
+            nested = [nested]
+        bb = _bbox_from_path(nested)
+        self.assertEqual(bb, (10.0, 20.0, 30.0, 40.0))
+
+        # 3. Universal charge-pump flying caps (C1P/C1N, C2P/C2N) + VP/VN storage caps + DNP exclusion
+        u_cp = ComponentInfo(
+            primitive_id="u3", designator="U3", manufacturer_part="GENERIC_RS232", kind="IC",
+            pads={
+                "1": PadInfo("1", "C1P", 0.0, 0.0, 1, "cli_rotated", "C1P"),
+                "2": PadInfo("2", "VPLUS", 0.0, 20.0, 1, "cli_rotated", "VP"),
+                "3": PadInfo("3", "C1N", 0.0, 40.0, 1, "cli_rotated", "C1N"),
+                "4": PadInfo("4", "C2P", 0.0, 60.0, 1, "cli_rotated", "C2P"),
+                "5": PadInfo("5", "C2N", 0.0, 80.0, 1, "cli_rotated", "C2N"),
+                "6": PadInfo("6", "VMINUS", 0.0, 100.0, 1, "cli_rotated", "VN"),
+                "15": PadInfo("15", "GND", 100.0, 0.0, 1, "cli_rotated", "GND"),
+                "16": PadInfo("16", "V33", 100.0, 20.0, 1, "cli_rotated", "VCC"),
+            },
+        )
+        c10 = _cap("C10", "100nF", "C1P", "C1N", 20.0, 20.0)
+        c11_dnp = _cap("C11", "100nF DNP", "C2P", "C2N", 20.0, 70.0)
+        c11_dnp.dnp = True
+        c12 = _cap("C12", "100nF", "VPLUS", "GND", 30.0, 20.0)
+        c13 = _cap("C13", "100nF", "VMINUS", "GND", 30.0, 100.0)
+        snap = ProjectSnapshot("cp_test", "/tmp/cp.json", "json_snapshot", [u_cp, c10, c11_dnp, c12, c13])
+        ctx = inspect_ic_context(snap, ["U3"])
+        by_t = {t["task_id"]: t for t in ctx["ics"][0]["discovered_tasks"]}
+        self.assertEqual(by_t["U3_CP1_CHARGE_PUMP_CAP"]["deterministic_cp_flag"], "FLYING_CAP_PRESENT")
+        self.assertEqual(by_t["U3_CP2_CHARGE_PUMP_CAP"]["deterministic_cp_flag"], "MISSING_FLYING_CAP")
+        self.assertTrue(by_t["U3_CP2_CHARGE_PUMP_CAP"]["excluded_dnp_caps"][0].startswith("C11("))
+        self.assertEqual(by_t["U3_PIN2_VP_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertEqual(by_t["U3_PIN6_VN_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -9,6 +10,37 @@ from pathlib import Path
 from typing import Any
 
 from .models import ComponentInfo, PadInfo, ProjectSnapshot
+
+
+def _validate_live_cli_project_path(project_path: str | Path) -> tuple[bool, str, str]:
+    """
+    Validate that a project path is a .eprj3 project compatible with live `lceda-pro open`.
+    Single-file .epro2/.epro archives and offline .json snapshots degrade gracefully instead of stalling CLI.
+    """
+    p = Path(project_path)
+    resolved = p.resolve()
+    suf = resolved.suffix.lower()
+    if suf in (".epro2", ".epro"):
+        return (
+            False,
+            "",
+            f"UNSUPPORTED_LIVE_CLI_FORMAT: live lceda-pro CLI requires an unpacked .eprj3 project, not '{suf}' archive. "
+            "Offline parsing works directly on .epro2; open/save as .eprj3 in JLCEDA Pro v4.1+ for live canvas highlighting.",
+        )
+    if suf == ".json":
+        return (
+            False,
+            "",
+            "UNSUPPORTED_LIVE_CLI_FORMAT: portable .json snapshots are offline-only and cannot be opened in live lceda-pro CLI.",
+        )
+    if resolved.exists() and resolved.is_dir():
+        eprj_files = list(resolved.glob("*.eprj3"))
+        if not eprj_files:
+            return False, "", f"UNSUPPORTED_LIVE_CLI_FORMAT: directory '{resolved.name}' does not contain a .eprj3 file."
+        resolved = eprj_files[0]
+    elif suf != ".eprj3":
+        return False, "", f"UNSUPPORTED_LIVE_CLI_FORMAT: expected .eprj3 project, got '{resolved.name}'."
+    return True, str(resolved).replace("\\", "/"), ""
 
 
 def detect_cli_executable() -> dict[str, Any]:
@@ -81,13 +113,17 @@ def enrich_snapshot_with_live_cli(
     and optionally highlight a net / focus coordinates in the open editor window.
     Gracefully preserves offline snapshot if CLI is unavailable or project cannot load.
     """
+    ok_path, proj_path, path_err = _validate_live_cli_project_path(snapshot.project_path)
+    if not ok_path:
+        snapshot.warnings.append(f"Live CLI skipped; staying in offline_only mode: {path_err}")
+        return snapshot, {"cli_used": False, "reason": path_err}
+
     det = detect_cli_executable()
     if not det.get("ok"):
         snapshot.warnings.append(f"CLI unavailable; staying in offline_only mode: {det.get('error')}")
         return snapshot, {"cli_used": False, "reason": det.get("error")}
 
     exe = det["executable"]
-    proj_path = snapshot.project_path.replace("\\", "/")
 
     # Check if project is already open in an existing session; otherwise open a visible window
     sessions_resp = _run_cli(exe, ["session", "list"], timeout=15)
@@ -246,12 +282,19 @@ def highlight_and_focus_finding(
     if not highlight_net and not focus_mil:
         return {"ok": False, "error": "Provide at least one of highlight_net or focus_mil."}
 
+    if focus_mil is not None:
+        if len(focus_mil) != 2 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in focus_mil):
+            return {"ok": False, "cli_used": False, "error": f"INVALID_COORDINATES: focus_mil must be two finite numbers, got {focus_mil!r}."}
+
+    ok_path, proj_str, path_err = _validate_live_cli_project_path(project_path)
+    if not ok_path:
+        return {"ok": False, "cli_used": False, "error": path_err}
+
     det = detect_cli_executable()
     if not det.get("ok"):
         return {"ok": False, "cli_used": False, "error": det.get("error")}
 
     exe = det["executable"]
-    proj_str = str(Path(project_path).resolve()).replace("\\", "/")
 
     sessions_resp = _run_cli(exe, ["session", "list"], timeout=15)
     sid = None
@@ -277,6 +320,7 @@ def highlight_and_focus_finding(
         session_origin = "cli"
         created_session = True
 
+    succeeded = False
     try:
         ready = False
         for _ in range(15):
@@ -302,15 +346,28 @@ let cleared = false;
 if (args.clear_previous && eda.pcb_Net && typeof eda.pcb_Net.unhighlightAllNets === 'function') {
   try { cleared = Boolean(await eda.pcb_Net.unhighlightAllNets()); } catch {}
 }
+let netExists = null;
+if (args.highlight_net && eda.pcb_Net && typeof eda.pcb_Net.getAllNetsName === 'function') {
+  try {
+    const allNets = await eda.pcb_Net.getAllNetsName();
+    if (Array.isArray(allNets)) {
+      netExists = allNets.includes(args.highlight_net);
+    }
+  } catch {}
+}
 let highlighted = false;
 if (args.highlight_net) {
-  try { highlighted = Boolean(await eda.pcb_Net.highlightNet(args.highlight_net)); } catch {}
+  if (netExists === false) {
+    highlighted = false;
+  } else {
+    try { highlighted = Boolean(await eda.pcb_Net.highlightNet(args.highlight_net)); } catch {}
+  }
 }
 let navigated = false;
 if (Array.isArray(args.focus_mil) && args.focus_mil.length === 2) {
   try { navigated = Boolean(await eda.pcb_Document.navigateToCoordinates(args.focus_mil[0], args.focus_mil[1])); } catch {}
 }
-return { ok: true, pcbUuid, cleared, highlighted, navigated };
+return { ok: true, pcbUuid, cleared, netExists, highlighted, navigated };
 """
         inv_args = json.dumps({
             "highlight_net": highlight_net,
@@ -321,17 +378,23 @@ return { ok: true, pcbUuid, cleared, highlighted, navigated };
         if not inv.get("ok") or not isinstance(inv.get("value"), dict) or not inv["value"].get("ok"):
             return {"ok": False, "cli_used": True, "error": str(inv)}
         val = inv["value"]
-        return {
+        succeeded = True
+        out_res: dict[str, Any] = {
             "ok": True,
             "cli_used": True,
             "session_id": sid,
             "pcb_uuid": val.get("pcbUuid"),
             "cleared_previous": val.get("cleared", False),
+            "net_exists_on_pcb": val.get("netExists"),
             "highlighted": val.get("highlighted", False),
             "navigated": val.get("navigated", False),
             "highlight_net": highlight_net,
             "focus_mil": list(focus_mil) if focus_mil is not None else None,
         }
+        if val.get("netExists") is False:
+            out_res["warning"] = f"NET_NOT_FOUND_ON_PCB: net '{highlight_net}' does not exist in PCB netlist."
+        return out_res
     finally:
-        if not keep_session_open and (created_session or session_origin == "cli"):
+        # Always destroy newly opened CLI sessions on failure/timeout (or when keep_session_open=False) to prevent zombie windows
+        if (created_session or session_origin == "cli") and (not keep_session_open or not succeeded):
             _run_cli(exe, ["session", "close", "--session", sid, "--destroy"], timeout=15)

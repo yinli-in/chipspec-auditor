@@ -64,8 +64,11 @@ def _parse_e2_stream(file_path: Path) -> list[dict[str, Any]]:
         return _parse_e2_lines(f)
 
 
+MAX_EPRO2_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB streaming Zip-Bomb cap
+
+
 def _load_epro2_docs(archive_path: Path) -> tuple[str, list[dict[str, Any]]]:
-    """Read an EasyEDA Pro .epro2 ZIP archive containing an .epru document stream directly offline."""
+    """Read an EasyEDA Pro .epro2 ZIP archive containing an .epru document stream directly offline (with Zip-Bomb protection)."""
     if not zipfile.is_zipfile(archive_path):
         raise ValueError(f"Archive '{archive_path.name}' is not a valid .epro2 ZIP container.")
     with zipfile.ZipFile(archive_path, "r") as zf:
@@ -76,7 +79,26 @@ def _load_epro2_docs(archive_path: Path) -> tuple[str, list[dict[str, Any]]]:
                 "Open it in JLCEDA Pro v4.1+ and save/export as an .eprj3 folder project first."
             )
         epru_name = sorted(epru_names, key=lambda n: -zf.getinfo(n).file_size)[0]
-        raw_text = zf.read(epru_name).decode("utf-8", errors="ignore")
+        info = zf.getinfo(epru_name)
+        if info.file_size > MAX_EPRO2_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                f"ZIP_BOMB_REJECTED: '{epru_name}' declares uncompressed size {info.file_size} bytes "
+                f"(exceeds safety cap {MAX_EPRO2_UNCOMPRESSED_BYTES} bytes)."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        with zf.open(info, "r") as zfh:
+            while True:
+                buf = zfh.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > MAX_EPRO2_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        f"ZIP_BOMB_REJECTED: '{epru_name}' decompressed stream exceeded {MAX_EPRO2_UNCOMPRESSED_BYTES} bytes."
+                    )
+                chunks.append(buf)
+        raw_text = b"".join(chunks).decode("utf-8", errors="ignore")
         return archive_path.stem, _parse_e2_lines(raw_text.splitlines())
 
 
@@ -297,37 +319,40 @@ def _transform_local_pad(
 
 
 def _bbox_from_path(path_obj: Any) -> tuple[float, float, float, float] | None:
-    """Extract conservative axis-aligned bounding box (x1, y1, x2, y2) from EasyEDA path arrays."""
+    """Extract conservative axis-aligned bounding box (x1, y1, x2, y2) iteratively (immune to deep-nesting RecursionError)."""
     xs: list[float] = []
     ys: list[float] = []
+    stack: list[Any] = [path_obj]
+    visited = 0
+    max_nodes = 200_000
 
-    def walk(node: Any) -> None:
+    while stack and visited < max_nodes:
+        node = stack.pop()
+        visited += 1
         if not isinstance(node, list) or not node:
-            return
+            continue
         if isinstance(node[0], list):
-            for sub in node:
-                walk(sub)
-            return
+            for sub in reversed(node):
+                stack.append(sub)
+            continue
         # Circle format: ["CIRCLE", cx, cy, radius] (e.g. mounting-hole or circular PROHIBIT keepout)
         if node[0] == "CIRCLE" and len(node) >= 4 and all(isinstance(v, (int, float)) for v in node[1:4]):
             cx, cy, r = float(node[1]), float(node[2]), abs(float(node[3]))
             xs.extend([cx - r, cx + r])
             ys.extend([cy - r, cy + r])
-            return
+            continue
         # Rectangle format: ["R", x, y, width, height, ...]
         if node[0] == "R" and len(node) >= 5 and all(isinstance(v, (int, float)) for v in node[1:5]):
             x, y, w, h = float(node[1]), float(node[2]), float(node[3]), float(node[4])
-            # EasyEDA rectangle origin is top-left (y downward in height) or corner; include both extents conservatively
             xs.extend([x, x + w])
             ys.extend([y - h, y])
-            return
+            continue
         # Polyline format: [x0, y0, "L", x1, y1, x2, y2, ...]
         i = 0
         while i < len(node):
             item = node[i]
             if isinstance(item, str):
                 if item == "ARC" and i + 3 < len(node):
-                    # ["ARC", angle, endX, endY]
                     if isinstance(node[i + 2], (int, float)) and isinstance(node[i + 3], (int, float)):
                         xs.append(float(node[i + 2]))
                         ys.append(float(node[i + 3]))
@@ -342,7 +367,6 @@ def _bbox_from_path(path_obj: Any) -> tuple[float, float, float, float] | None:
             else:
                 i += 1
 
-    walk(path_obj)
     if not xs or not ys:
         return None
     return min(xs), min(ys), max(xs), max(ys)

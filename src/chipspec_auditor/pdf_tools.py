@@ -1,16 +1,149 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
+MAX_PDF_DOWNLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB hard streaming cap against download OOM DoS
+_SAFE_PDF_ID_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff() +]+$")
+
 
 class EncryptedPdfError(ValueError):
     """Raised when a PDF requires a non-empty user password to read."""
+
+
+def resolve_safe_pdf_path(pdf_dir: Path, pdf_id: str) -> Path:
+    """
+    Strictly resolve `<pdf_dir>/<pdf_id>.pdf` while blocking path traversal (`..`, `/`, `\\`, drive letters, symlinks escaping `pdf_dir`).
+    Raises ValueError('INVALID_PDF_ID: ...') on any unsafe pdf_id.
+    """
+    raw = str(pdf_id or "").strip()
+    if (
+        not raw
+        or "\x00" in raw
+        or "/" in raw
+        or "\\" in raw
+        or ":" in raw
+        or ".." in raw
+        or raw in (".", "..")
+        or Path(raw).name != raw
+        or not _SAFE_PDF_ID_RE.fullmatch(raw)
+    ):
+        raise ValueError(f"INVALID_PDF_ID: path traversal or unsafe characters rejected in pdf_id={pdf_id!r}.")
+    base = pdf_dir.resolve()
+    target = (base / f"{raw}.pdf").resolve()
+    try:
+        if not target.is_relative_to(base):
+            raise ValueError(f"INVALID_PDF_ID: resolved path escapes pdf_dir for pdf_id={pdf_id!r}.")
+    except AttributeError:
+        if base not in target.parents:
+            raise ValueError(f"INVALID_PDF_ID: resolved path escapes pdf_dir for pdf_id={pdf_id!r}.")
+    return target
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_public_http_url(url: str, *, allow_private: bool = False) -> str:
+    """
+    SSRF & arbitrary-protocol guard for datasheet downloads:
+    - Only permits `http://` and `https://` (blocks `file://`, `ftp://`, `gopher://`, `data://`, etc.).
+    - Unless `allow_private=True` (explicit test-only flag), blocks localhost, loopback (127.0.0.0/8, ::1),
+      RFC1918 private nets, link-local / cloud metadata (169.254.169.254, fe80::/10), and reserved ranges.
+    """
+    cleaned = (url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"SSRF_BLOCKED: unsupported URL scheme {scheme!r}; only http/https are permitted.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("SSRF_BLOCKED: URL is missing a valid hostname.")
+    if allow_private:
+        return cleaned
+
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError(f"SSRF_BLOCKED: local/internal hostname {host!r} is not permitted.")
+
+    # Direct literal IP check first (avoids unnecessary DNS lookup and catches IPv4/IPv6 literals immediately)
+    try:
+        ip_lit = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None:
+        if _is_disallowed_ip(ip_lit):
+            raise ValueError(f"SSRF_BLOCKED: non-public IP address {ip_lit} is not permitted.")
+        return cleaned
+
+    # DNS resolution check (catches hostnames resolving to loopback/private/link-local metadata IPs)
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Let urlopen report normal DNS/network error if host cannot be resolved locally (e.g. corporate proxy)
+        return cleaned
+    for info in infos:
+        addr_str = info[4][0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError(
+                f"SSRF_BLOCKED: hostname {host!r} resolves to non-public IP {resolved_ip}."
+            )
+    return cleaned
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, *, allow_private: bool = False) -> None:
+        super().__init__()
+        self._allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_public_http_url(newurl, allow_private=self._allow_private)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_capped(url: str, *, timeout: int, allow_private: bool = False, max_bytes: int = MAX_PDF_DOWNLOAD_BYTES) -> bytes:
+    validated = validate_public_http_url(url, allow_private=allow_private)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_private=allow_private))
+    req = urllib.request.Request(validated, headers={"User-Agent": _DEFAULT_UA})
+    with opener.open(req, timeout=timeout) as resp:
+        cl_hdr = resp.headers.get("Content-Length")
+        if cl_hdr:
+            try:
+                if int(cl_hdr) > max_bytes:
+                    raise ValueError(f"DOWNLOAD_TOO_LARGE: Content-Length {cl_hdr} exceeds cap {max_bytes} bytes.")
+            except ValueError as exc:
+                if "DOWNLOAD_TOO_LARGE" in str(exc):
+                    raise
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = resp.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"DOWNLOAD_TOO_LARGE: response body exceeded {max_bytes} bytes safety cap.")
+            chunks.append(buf)
+        return b"".join(chunks)
 
 
 # Detect catastrophic-backtracking ReDoS patterns (nested quantifiers like (a+)+, (a*)*, (a|aa)+, (.+){2,})
@@ -172,12 +305,28 @@ def _atomic_write_bytes(dest_path: Path, data: bytes) -> None:
                 pass
 
 
-def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[str, Any]:
+def fetch_datasheet_pdf(
+    url: str,
+    dest_path: Path,
+    timeout: int = 20,
+    *,
+    allow_private_urls: bool = False,
+    max_bytes: int = MAX_PDF_DOWNLOAD_BYTES,
+) -> dict[str, Any]:
     """
     Download a datasheet PDF from either a direct PDF URL or an LCSC HTML datasheet page
-    (automatically extracting embedded atta.szlcsc.com PDF links). Validates text extractability
-    and writes atomically via temp file + os.replace().
+    (automatically extracting embedded atta.szlcsc.com PDF links). Validates public http/https URLs
+    (SSRF defense), caps streaming download size (64 MiB), validates text extractability, and
+    writes atomically via temp file + os.replace().
     """
+    if not url or not url.strip():
+        return {"ok": False, "error": "NO_DATASHEET_URL"}
+
+    try:
+        validate_public_http_url(url, allow_private=allow_private_urls)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "url": url}
+
     if dest_path.exists() and dest_path.stat().st_size > 4096:
         try:
             q = check_pdf_text_quality(dest_path)
@@ -187,13 +336,8 @@ def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[st
         except ValueError:
             pass  # Corrupt cache file -> re-fetch cleanly
 
-    if not url or not url.strip():
-        return {"ok": False, "error": "NO_DATASHEET_URL"}
-
     try:
-        req = urllib.request.Request(url.strip(), headers={"User-Agent": _DEFAULT_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+        data = _download_capped(url, timeout=timeout, allow_private=allow_private_urls, max_bytes=max_bytes)
         source = "direct_pdf"
         if not data.startswith(b"%PDF-"):
             html_txt = data.decode("utf-8", errors="ignore")
@@ -203,9 +347,7 @@ def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[st
             if not m:
                 return {"ok": False, "error": "HTML_NO_EMBEDDED_PDF_LINK", "url": url}
             pdf_url = m.group(0)
-            req2 = urllib.request.Request(pdf_url, headers={"User-Agent": _DEFAULT_UA})
-            with urllib.request.urlopen(req2, timeout=timeout) as resp2:
-                data = resp2.read()
+            data = _download_capped(pdf_url, timeout=timeout, allow_private=allow_private_urls, max_bytes=max_bytes)
             source = "html_extracted_pdf"
         if not data.startswith(b"%PDF-"):
             return {"ok": False, "error": "RESPONSE_NOT_PDF", "url": url}
@@ -215,6 +357,8 @@ def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[st
         if not q["is_usable_text_pdf"]:
             return {"ok": False, "error": "SCANNED_OR_GARBLED_PDF", "path": str(dest_path), "quality": q}
         return {"ok": True, "source": source, "path": str(dest_path), "quality": q}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "url": url}
     except Exception as exc:
         return {"ok": False, "error": f"FETCH_FAILED: {exc}", "url": url}
 

@@ -376,6 +376,125 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"%PDF-1.7\nhello")
             self.assertEqual(list(tdp.glob("*.tmp")), [])
 
+    def test_round9_ssrf_path_traversal_and_hydrator_anti_cheat(self) -> None:
+        """Round 9: SSRF blocking, path traversal rejection, and hydrator anti-cheat (short anchor, variant units, duplicate task_id, bad page types)."""
+        from chipspec_auditor.pdf_tools import fetch_datasheet_pdf, resolve_safe_pdf_path
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pdf_dir = tdp / "pdfs"
+            pdf_dir.mkdir()
+            _make_sample_pdf(pdf_dir / "TEST_CHIP.pdf")
+            # Put a secret PDF outside pdf_dir
+            _make_sample_pdf(tdp / "SECRET.pdf")
+
+            # 1. SSRF: file://, loopback, link-local cloud metadata, ftp:// MUST be blocked before network/file I/O
+            for bad_url in (
+                "file:///C:/Windows/win.ini",
+                "http://127.0.0.1:80/a.pdf",
+                "http://[::1]/a.pdf",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal.pdf",
+                "ftp://example.com/a.pdf",
+            ):
+                r = fetch_datasheet_pdf(bad_url, pdf_dir / "out.pdf", timeout=2)
+                self.assertFalse(r["ok"], msg=bad_url)
+                self.assertIn("SSRF_BLOCKED", r.get("error", ""), msg=bad_url)
+
+            # 2. Path traversal on pdf_id rejected
+            for bad_id in ("../SECRET", "..\\SECRET", "C:/Windows/win", "a/b", "", "."):
+                with self.assertRaises(ValueError, msg=bad_id):
+                    resolve_safe_pdf_path(pdf_dir, bad_id)
+
+            # 3. Hydrator anti-cheat: short anchor, 0.5cm/200mil variant attribution, duplicate task_id, bool/float/0/-1/str pages, traversal pdf_id
+            cheat_draft = {
+                "findings": [
+                    {
+                        "task_id": "C_SHORT",
+                        "status": "PASS",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1,
+                        "quote_anchor": "mm",
+                        "datasheet_requirement": "Place cap close.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": True},
+                    },
+                    {
+                        "task_id": "C_VARIANT_CM",
+                        "status": "FAIL",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1,
+                        "quote_anchor": "as close as possible",
+                        "datasheet_requirement": "Datasheet specifies capacitor within 0.5 cm (200 mil).",
+                        "engineering_baseline": {"limit_mm": 5.0},
+                        "tool_evidence": {"distance_mm": 8.0},
+                    },
+                    {
+                        "task_id": "C_DUP",
+                        "status": "PASS",
+                        "pdf_id": None,
+                        "datasheet_page": None,
+                        "quote_anchor": None,
+                        "datasheet_requirement": "N/A",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": True},
+                    },
+                    {
+                        "task_id": "C_DUP",
+                        "status": "FAIL",
+                        "pdf_id": None,
+                        "datasheet_page": None,
+                        "quote_anchor": None,
+                        "datasheet_requirement": "N/A",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": False},
+                    },
+                    {
+                        "task_id": "C_BOOL_PG",
+                        "status": "PASS",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": True,
+                        "quote_anchor": "as close as possible",
+                        "datasheet_requirement": "Place cap close.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": True},
+                    },
+                    {
+                        "task_id": "C_FLOAT_PG",
+                        "status": "PASS",
+                        "pdf_id": "TEST_CHIP",
+                        "datasheet_page": 1.5,
+                        "quote_anchor": "as close as possible",
+                        "datasheet_requirement": "Place cap close.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": True},
+                    },
+                    {
+                        "task_id": "C_TRAV",
+                        "status": "PASS",
+                        "pdf_id": "../SECRET",
+                        "datasheet_page": 1,
+                        "quote_anchor": "as close as possible",
+                        "datasheet_requirement": "Place cap close.",
+                        "engineering_baseline": None,
+                        "tool_evidence": {"ok": True},
+                    },
+                ]
+            }
+            hyd, summ = hydrate_audit_report(cheat_draft, pdf_dir)
+            self.assertFalse(summ["validation_passed"])
+            self.assertEqual(summ["verified"], 1)  # Only C_VARIANT_CM has valid anchor+page (caught by honesty_errors)
+            self.assertEqual(summ["failed"], 4)  # C_SHORT, C_BOOL_PG, C_FLOAT_PG, C_TRAV
+            schema_msgs = " | ".join(e["error"] for e in summ["schema_errors"])
+            self.assertIn("Duplicate task_id 'C_DUP'", schema_msgs)
+            self.assertIn("Invalid 'datasheet_page' True", schema_msgs)
+            self.assertIn("Invalid 'datasheet_page' 1.5", schema_msgs)
+            self.assertGreaterEqual(len(summ["honesty_errors"]), 1)
+            by_tid = {f["task_id"]: f for f in hyd["findings"]}
+            self.assertFalse(by_tid["C_SHORT"]["quote_verified"])
+            self.assertFalse(by_tid["C_BOOL_PG"]["quote_verified"])
+            self.assertFalse(by_tid["C_TRAV"]["quote_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

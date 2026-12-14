@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from .models import Status
-from .pdf_tools import extract_verbatim_from_page
+from .pdf_tools import extract_verbatim_from_page, resolve_safe_pdf_path
 
 VALID_STATUSES: frozenset[str] = frozenset(s.value for s in Status)
+MIN_ASCII_ANCHOR_ALNUM = 8
+MIN_CJK_ANCHOR_CHARS = 4
 
 # Official 3-column separation schema required on every finding:
 # 1. datasheet_requirement : Manufacturer datasheet qualitative/quantitative rule (or "NOT_IN_DATASHEET" / "N/A")
@@ -21,15 +23,28 @@ REQUIRED_THREE_COLUMNS: tuple[str, str, str] = (
 )
 
 _FALSE_BASELINE_ATTRIBUTION_RE = re.compile(
-    r"(?:datasheet|手册|原厂(?:要求|规定|建议|规范)).{0,28}"
-    r"(?:5\.?0?\s*mm|5\s*毫米|10\.?0?\s*mm|10\s*毫米|1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?)",
+    r"(?:datasheet|手册|原厂(?:要求|规定|建议|规范)).{0,32}"
+    r"(?:(?:[<≤]=?\s*)?(?:5(?:\.0+)?\s*(?:mm|毫米)|10(?:\.0+)?\s*(?:mm|毫米)|"
+    r"0\.5\s*cm|1(?:\.0+)?\s*cm|200\s*mil|400\s*mil)|1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?)",
     re.IGNORECASE,
 )
 
 _BASELINE_NUM_RE = re.compile(
-    r"\b(?:(?:5(?:\.0+)?|10(?:\.0+)?)\s*(?:mm|毫米)|1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?)\b",
+    r"(?:[<≤]=?\s*)?(?:\b(?:5(?:\.0+)?|10(?:\.0+)?)\s*(?:mm|毫米)|"
+    r"\b(?:0\.5|1(?:\.0+)?)\s*cm\b|"
+    r"\b(?:200|400)\s*mil\b|"
+    r"\b1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?\b)",
     re.IGNORECASE,
 )
+
+def _is_trivial_quote_anchor(anchor: str) -> bool:
+    """Reject trivial ultra-short anchors (e.g. 'a', 'the', '1', 'mm') that can trivially match any PDF page."""
+    s = (anchor or "").strip()
+    if not s:
+        return True
+    cjk_cnt = len(re.findall(r"[\u4e00-\u9fff]", s))
+    alnum_cnt = len(re.findall(r"[A-Za-z0-9]", s))
+    return (cjk_cnt < MIN_CJK_ANCHOR_CHARS) and (alnum_cnt < MIN_ASCII_ANCHOR_ALNUM)
 
 _EXPLICIT_SEPARATION_MARKERS = (
     "not datasheet",
@@ -105,6 +120,16 @@ def _validate_finding_schema(item: Any, index: int) -> list[dict[str, Any]]:
                     "error": f"Required 3-column field '{col}' must be non-empty.",
                 })
 
+    # Enforce strict positive integer datasheet_page when provided (explicitly reject bool True/False, float 2.5, <=0, str)
+    page = item.get("datasheet_page")
+    if page is not None:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            errors.append({
+                "index": index,
+                "task_id": tid,
+                "error": f"Invalid 'datasheet_page' {page!r}; must be a positive integer >= 1 (booleans/floats/strings rejected).",
+            })
+
     return errors
 
 
@@ -172,11 +197,24 @@ def hydrate_audit_report(
         schema_errors.append({"index": None, "task_id": None, "error": "Top-level 'findings' must be a list."})
         findings = []
 
+    seen_task_ids: set[str] = set()
     for idx, item in enumerate(findings):
         item_schema_errs = _validate_finding_schema(item, idx)
         schema_errors.extend(item_schema_errs)
         if not isinstance(item, dict):
             continue
+
+        raw_tid = item.get("task_id")
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            norm_tid = raw_tid.strip()
+            if norm_tid in seen_task_ids:
+                schema_errors.append({
+                    "index": idx,
+                    "task_id": norm_tid,
+                    "error": f"Duplicate task_id {norm_tid!r} found in findings; each task_id must be unique.",
+                })
+            else:
+                seen_task_ids.add(norm_tid)
 
         pdf_id = item.get("pdf_id")
         page = item.get("datasheet_page")
@@ -187,19 +225,47 @@ def hydrate_audit_report(
             item["quote_verified"] = None
             item["datasheet_verbatim_quote"] = None
             skipped += 1
+        elif isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            item["quote_verified"] = False
+            item["datasheet_verbatim_quote"] = None
+            failed += 1
+            failed_items.append({
+                "task_id": item.get("task_id"),
+                "pdf_id": pdf_id,
+                "page": page,
+                "anchor": anchor,
+                "reason": f"Invalid datasheet_page {page!r} (must be integer >= 1)",
+            })
+        elif _is_trivial_quote_anchor(str(anchor or "")):
+            item["quote_verified"] = False
+            item["datasheet_verbatim_quote"] = None
+            failed += 1
+            failed_items.append({
+                "task_id": item.get("task_id"),
+                "pdf_id": pdf_id,
+                "page": page,
+                "anchor": anchor,
+                "reason": (
+                    f"Trivial/too-short quote_anchor {anchor!r}; require >= {MIN_ASCII_ANCHOR_ALNUM} "
+                    f"ASCII alnum chars or >= {MIN_CJK_ANCHOR_CHARS} CJK chars."
+                ),
+            })
         else:
-            pdf_file = pdf_dir / f"{pdf_id}.pdf"
-            if not pdf_file.exists():
+            try:
+                pdf_file = resolve_safe_pdf_path(pdf_dir, str(pdf_id))
+            except ValueError as exc:
+                item["quote_verified"] = False
+                item["datasheet_verbatim_quote"] = None
+                failed += 1
+                failed_items.append({"task_id": item.get("task_id"), "pdf_id": pdf_id, "reason": str(exc)})
+                pdf_file = None
+            if pdf_file is not None and not pdf_file.exists():
                 item["quote_verified"] = False
                 item["datasheet_verbatim_quote"] = None
                 failed += 1
                 failed_items.append({"task_id": item.get("task_id"), "reason": f"PDF not found: {pdf_file.name}"})
-            else:
-                try:
-                    page_int = int(page)
-                except (TypeError, ValueError):
-                    page_int = -1
-                ok_q, exact_quote = extract_verbatim_from_page(pdf_file, page_int, str(anchor or ""))
+            elif pdf_file is not None:
+                ok_q, exact_quote = extract_verbatim_from_page(pdf_file, page, str(anchor or ""))
                 item["quote_verified"] = ok_q
                 item["datasheet_verbatim_quote"] = exact_quote
                 if ok_q:
