@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _DNP_TOKEN_RE = re.compile(
     r"(?:^|[\s(/,_\-\[\]])(?:DNP|DNI|NM|NC|DNS|NO[\s_-]?STUFF|DO[\s_-]?NOT[\s_-]?(?:POPULATE|MOUNT|INSTALL)|"
@@ -39,21 +40,28 @@ _VOLT_RE = re.compile(r"(?P<val>\d+(?:\.\d+)?)\s*v\b", re.IGNORECASE)
 _GND_EXACT = {"gnd", "agnd", "dgnd", "pgnd", "gnd_d", "gnd_a", "vss", "avss", "dvss", "0v"}
 
 
+def _norm_text(text: str | None) -> str:
+    if not text:
+        return ""
+    return unicodedata.normalize("NFKC", str(text)).strip()
+
+
 def is_dnp_text(text: str | None) -> bool:
     """Detect Do-Not-Populate / NC / NM / 空贴 / 不焊 markers in a component value or name string."""
-    if not text:
+    s = _norm_text(text)
+    if not s:
         return False
-    return bool(_DNP_TOKEN_RE.search(str(text).strip()))
+    return bool(_DNP_TOKEN_RE.search(s))
 
 
 def parse_capacitance_uf(text: str | None) -> float | None:
     """
     Parse capacitor values into microfarads (uF):
-    supports '100nF', '100n', '2u2', '4n7', '2p2', '10μF/16V/X7R/0603', and 3-digit EIA codes ('104', '105', '472').
+    supports '100nF', '100n', '2u2', '4n7', '2p2', '10μF/16V/X7R/0603', fullwidth '１００ｎＦ', and 3-digit EIA codes ('104', '105', '472').
     """
-    if not text:
+    s = _norm_text(text)
+    if not s:
         return None
-    s = str(text).strip()
 
     # 1. European notation (2u2, 4n7, 2p2)
     eu = _CAP_EU_RE.search(s)
@@ -100,9 +108,9 @@ def parse_resistance_ohm(text: str | None) -> float | None:
     supports '0R', '0Ω', '4K7', '4K7/1%', '5R1', '0.10R 1%', '10mΩ' (milliohm), '10MΩ' (Megaohm),
     and '10kΩ ±1%'. Bare unitless numbers like '100' return None to avoid guessing between literal ohms and EIA codes.
     """
-    if not text:
+    s = _norm_text(text)
+    if not s:
         return None
-    s = str(text).strip()
 
     # 1. European notation (4K7, 5R1, 1M2, 0R5, including with tolerance/package suffixes)
     eu = _RES_EU_RE.search(s)
@@ -141,9 +149,9 @@ def parse_resistance_ohm(text: str | None) -> float | None:
 
 def parse_voltage_v(text: str | None) -> float | None:
     """Parse voltage hints like '5V', '+3V3', '3.3V', '25V' into volts."""
-    if not text:
+    s = _norm_text(text)
+    if not s:
         return None
-    s = str(text).strip()
     v_mid = re.search(r"(?:^|[^0-9])(\d+)[vV](\d+)(?:$|[^0-9])", s)
     if v_mid:
         return float(f"{v_mid.group(1)}.{v_mid.group(2)}")

@@ -176,6 +176,24 @@
       "mcp_11_tool_schema_and_live_9step_pipeline": "PASS (all 11 unified tools aligned + live mcp-serve discover->inspect->search->read->hydrate->diff->render verified)",
       "clean_venv_wheel_install_no_pythonpath": "PASS (validate-specs, list-tools=11, render-report HTML=11599B/MD=2802B w/ diff, and 46/46 unit tests)",
       "notes": "Round 7 exposed and fixed: DNP/NC/NM/Add-into-BOM=No placeholder exclusion across decoupling/CAN/I2C/USB-C (with excluded_dnp_* disclosure), exact concave/L-shaped polygon keepout geometry (eliminating 32/32 AABB false positives on RA6E2+H610), European/no-F/suffix/milliohm-vs-Megaohm/EIA cap value parsing (2u2, 100n, 104, 0R, 4K7/1%, 10mOhm vs 10MOhm), ferrite-bead isolated analog supply tracing & VS supply pin recognition (INA219/TMP75), and zero-dependency single-file offline HTML/Markdown 3-column report renderer (render_audit_report / render-report). Note: Claude Code worker returned HTTP 403 insufficient balance during this round."
+    },
+    {
+      "board": "Round 8 Chaos & Torture Suite (3,000-part / 100k-trace monster board + multi-unit/cycle/devil-PDF/XSS/MCP-DoS + Hell Composite Adversarial Board)",
+      "date": "2026-12-14",
+      "monster_scale_speedup_before_vs_after": {
+        "inspect_all_keepout_zones_50x100k": "0.923s -> 0.084s (11.0x)",
+        "discover_board_3000parts_50ics": "1.333s -> 0.174s (7.7x)",
+        "inspect_ic_context_50ics_batched": "0.409s -> 0.080s (5.1x, 115.9 KB)",
+        "diff_audit_snapshots_3000parts_x2": "2.664s -> 0.341s (7.8x)",
+        "redos_guard_24a_query": "1.003s -> 0.003s (334x)"
+      },
+      "hell_composite_board_dual_vendor_e2e": {
+        "gemini_flash": {"cli_calls": 7, "verified_quotes": "6/6", "failed_quotes": 0, "status_counts": {"FAIL": 3, "PASS": 5, "UNKNOWN": 1}, "rendered_html_bytes": 19157, "rendered_md_bytes": 6255, "raw_xss_tags": 0},
+        "deepseek_v4_flash_via_codex": {"cli_calls": 7, "verified_quotes": "6/6", "failed_quotes": 0, "status_counts": {"FAIL": 3, "PASS": 5, "UNKNOWN": 1}, "rendered_html_bytes": 21444, "rendered_md_bytes": 6578, "raw_xss_tags": 0}
+      },
+      "hell_board_cross_vendor_agreement": "9/9 (100.0% exact status match, FAIL Jaccard = 1.000, 12/12 verbatim quotes verified, 0 false positives)",
+      "clean_venv_wheel_install_no_pythonpath": "PASS (50/50 unit tests in 3.53s + validate-specs + list-tools=11 + render-report)",
+      "notes": "Round 8 exposed and fixed: 2D spatial grid acceleration for keepouts + O(N) cached net-index for discovery/diff, multi-unit schematic symbol merging (U1.1/U1.2/U1A) & angle/rotation fallback (37.5 deg @ -50000mil), VCC-shorted-to-GND detection, multi-hop DNP terminator traversal across chokes+series-R, password-locked PDF graceful degradation, hyphenated line-break rejoining, NFKC fullwidth value parsing, ReDoS nested-quantifier guard, atomic temp+os.replace PDF cache write, HTML/MD zero-XSS & table-escape hardening, and MCP 32 MiB anti-OOM frame cap."
     }
   ]
 }

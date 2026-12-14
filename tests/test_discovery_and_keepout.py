@@ -1135,6 +1135,93 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
             self.assertEqual(len(parsed.keepout_zones), 1)
             self.assertEqual(len(parsed.keepout_zones[0].polygon_mil or []), 6)
 
+    def test_round8_multiunit_bga_37deg_cycles_vcc_gnd_short_and_spatial_keepout(self) -> None:
+        """Round 8: Multi-unit U1.1/U1.2/U1A merging, 37.5 deg @ -50000mil, cyclic 0R/FB topology, VCC=GND short, pathological polygons, and spatial grid parity."""
+        # 1. Multi-unit schematic symbols (U1.1 + U1.2 + U2A + U2B) + BGA pad names + 37.5 deg + negative coords
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "multiunit_bga"
+            (ep / "sheet").mkdir(parents=True)
+            (ep / "pcb").mkdir(parents=True)
+            proj = ep / "board.eprj3"
+            proj.write_text("{}", encoding="utf-8")
+            sch = "\n".join([
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sa"}|',
+                '{"type":"PIN","ticket":2,"id":"p1"}||{}|',
+                '{"type":"ATTR","ticket":3}||{"parentId":"p1","key":"Pin Number","value":"A1"}|',
+                '{"type":"ATTR","ticket":4}||{"parentId":"p1","key":"Pin Name","value":"VDD"}|',
+                '{"type":"DOCHEAD","ticket":5}||{"docType":"SYMBOL","uuid":"sb"}|',
+                '{"type":"PIN","ticket":6,"id":"p2"}||{}|',
+                '{"type":"ATTR","ticket":7}||{"parentId":"p2","key":"Pin Number","value":"AA1"}|',
+                '{"type":"ATTR","ticket":8}||{"parentId":"p2","key":"Pin Name","value":"NRST"}|',
+                '{"type":"DOCHEAD","ticket":9}||{"docType":"SHEET","uuid":"sh1"}|',
+                '{"type":"COMPONENT","ticket":10,"id":"sc1"}||{}|',
+                '{"type":"ATTR","ticket":11}||{"parentId":"sc1","key":"Designator","value":"U1.1"}|',
+                '{"type":"ATTR","ticket":12}||{"parentId":"sc1","key":"Symbol","value":"sa"}|',
+                '{"type":"COMPONENT","ticket":13,"id":"sc2"}||{}|',
+                '{"type":"ATTR","ticket":14}||{"parentId":"sc2","key":"Designator","value":"U1.2"}|',
+                '{"type":"ATTR","ticket":15}||{"parentId":"sc2","key":"Symbol","value":"sb"}|',
+            ])
+            (ep / "sheet" / "s1.esch2").write_text(sch, encoding="utf-8")
+            pcb = "\n".join([
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"fp1"}|',
+                '{"type":"PAD","ticket":2}||{"num":"A1","centerX":10,"centerY":20,"layerId":1}|',
+                '{"type":"PAD","ticket":3}||{"num":"AA1","centerX":30,"centerY":40,"layerId":1}|',
+                '{"type":"DOCHEAD","ticket":4}||{"docType":"PCB","uuid":"pcb1"}|',
+                '{"type":"COMPONENT","ticket":5,"id":"pc1"}||{"x":-50000,"y":-50000,"layerId":1,"rotation":37.5}|',
+                '{"type":"ATTR","ticket":6}||{"parentId":"pc1","key":"Designator","value":"U1"}|',
+                '{"type":"ATTR","ticket":7}||{"parentId":"pc1","key":"Footprint","value":"fp1"}|',
+                '{"type":"PAD_NET","ticket":8,"id":"[\\"PAD_NET\\",\\"pc1\\",\\"A1\\"]"}||{"padNet":"V33"}|',
+                '{"type":"PAD_NET","ticket":9,"id":"[\\"PAD_NET\\",\\"pc1\\",\\"AA1\\"]"}||{"padNet":"NRST"}|',
+            ])
+            (ep / "pcb" / "p1.epcb2").write_text(pcb, encoding="utf-8")
+            snap_mu = parse_eprj3_offline(proj)
+            u1 = snap_mu.components[0]
+            self.assertEqual(u1.pads["A1"].symbol_name, "VDD")
+            self.assertEqual(u1.pads["AA1"].symbol_name, "NRST")
+            # 37.5 deg trig check at (-50000, -50000) for local (10, 20)
+            self.assertAlmostEqual(u1.pads["A1"].x_mil, -50004.242, places=2)
+            self.assertAlmostEqual(u1.pads["A1"].y_mil, -49978.045, places=2)
+
+        # 2. Cyclic 0R + FB loop (0 infinite recursion) + VCC shorted to GND detection
+        u_cyc = ComponentInfo(
+            primitive_id="uc1", designator="U1", manufacturer_part="GENERIC_CAN", kind="IC",
+            pads={
+                "1": PadInfo("1", "GND", 0.0, 0.0, 1, "cli_rotated", "VCC"),
+                "2": PadInfo("2", "NET_A", 0.0, 20.0, 1, "cli_rotated", "CANH"),
+                "3": PadInfo("3", "NET_C", 0.0, 40.0, 1, "cli_rotated", "CANL"),
+                "4": PadInfo("4", "NET_A", 0.0, 60.0, 1, "cli_rotated", "AVDD"),
+            },
+        )
+        r_loop = ComponentInfo(primitive_id="rl1", designator="R1", value_raw="0R", kind="RES", pads={"1": PadInfo("1", "NET_A", 10, 20, 1), "2": PadInfo("2", "NET_B", 20, 20, 1)})
+        fb_loop = ComponentInfo(primitive_id="fb1", designator="FB1", value_raw="600R", kind="IND", pads={"1": PadInfo("1", "NET_B", 20, 30, 1), "2": PadInfo("2", "NET_A", 10, 30, 1)})
+        snap_cyc = ProjectSnapshot("cyc_short", "/tmp/cs.json", "json_snapshot", [u_cyc, r_loop, fb_loop])
+        ctx_cyc = inspect_ic_context(snap_cyc, ["U1"])
+        tasks_cyc = {t["task_id"]: t for t in ctx_cyc["ics"][0]["discovered_tasks"]}
+        self.assertIn("U1_PIN1_VCC_POWER_SHORT", tasks_cyc)
+        self.assertEqual(tasks_cyc["U1_PIN1_VCC_POWER_SHORT"]["layout_baseline"]["deterministic_layout_flag"], "POWER_PIN_SHORTED_TO_GND")
+
+        # 3. Pathological polygons + 2D spatial index exact parity (>500 traces triggers spatial grid)
+        from chipspec_auditor.keepout import inspect_all_keepout_zones, inspect_region_keepout
+        fig8 = [(0.0, 0.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0)]
+        kz_list = [
+            KeepoutZone("KO_FIG8", 1, 0.0, 0.0, 100.0, 100.0, "fig8", ["TRACK"], polygon_mil=fig8),
+            KeepoutZone("KO_DEGEN2", 1, 0.0, 0.0, 100.0, 0.0, "2pt", ["TRACK"], polygon_mil=[(0.0, 0.0), (100.0, 0.0)]),
+            KeepoutZone("KO_FAR", 1, 2000.0, 2000.0, 2100.0, 2100.0, "far", ["TRACK"]),
+        ]
+        traces = [
+            TraceSegment("t_zero", "N1", 1, 50.0, 50.0, 50.0, 50.0, 6.0),
+            TraceSegment("t_vtx", "N2", 1, -20.0, 0.0, 0.0, 0.0, 6.0),
+        ] + [TraceSegment(f"t_bg_{i}", "BG", 1, 500.0 + i * 2.0, 500.0, 505.0 + i * 2.0, 505.0, 6.0) for i in range(600)]
+        sp_grid = ProjectSnapshot("grid_parity", "/tmp/gp.json", "json_snapshot", [], traces=traces, keepout_zones=kz_list)
+        all_indexed = inspect_all_keepout_zones(sp_grid)
+        for z, res in zip(kz_list, all_indexed):
+            direct = inspect_region_keepout(
+                sp_grid, z.x1_mil, z.y1_mil, z.x2_mil, z.y2_mil, [z.layer],
+                zone_id=z.zone_id, description=z.description, prohibit_types=z.prohibit_types, polygon_mil=z.polygon_mil,
+            )
+            self.assertEqual(res["intruding_lines"], direct["intruding_lines"])
+            self.assertEqual(res["has_hard_intrusion"], direct["has_hard_intrusion"])
+
 
 if __name__ == "__main__":
     unittest.main()

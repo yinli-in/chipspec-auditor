@@ -1,9 +1,32 @@
 from __future__ import annotations
 
+import os
 import re
+import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
+
+
+class EncryptedPdfError(ValueError):
+    """Raised when a PDF requires a non-empty user password to read."""
+
+
+# Detect catastrophic-backtracking ReDoS patterns (nested quantifiers like (a+)+, (a*)*, (a|aa)+, (.+){2,})
+_REDOS_NESTED_QUANT_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*?\}][^()]*\)\s*(?:[+*]|\{\s*\d+\s*,)")
+_REDOS_BACKREF_QUANT_RE = re.compile(r"\\[1-9]\s*(?:[+*]|\{\s*\d+\s*,)")
+MAX_REGEX_QUERY_LEN = 256
+
+
+def _is_redos_risk(query: str) -> bool:
+    if len(query) > MAX_REGEX_QUERY_LEN:
+        return True
+    if _REDOS_NESTED_QUANT_RE.search(query):
+        return True
+    if _REDOS_BACKREF_QUANT_RE.search(query):
+        return True
+    return False
 
 # Private Use Area (PUA) + invisible format/control chars (e.g. \uF020, \x00/\x01 from PDF symbol fonts)
 _PUA_RE = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\uFEFF\x00-\x08\x0b\x0c\x0e-\x1f]+")
@@ -47,9 +70,23 @@ def _open_verified_pdf(pdf_path: Path):
         raise ValueError(f"INVALID_OR_CORRUPT_PDF: '{pdf_path.name}' does not have a valid %PDF- header.")
     pymupdf = _require_pymupdf()
     try:
-        return pymupdf.open(pdf_path, filetype="pdf")
+        doc = pymupdf.open(pdf_path, filetype="pdf")
     except Exception as exc:
         raise ValueError(f"INVALID_OR_CORRUPT_PDF: failed to open '{pdf_path.name}': {exc}") from exc
+    if getattr(doc, "needs_pass", False):
+        try:
+            unlocked = bool(doc.authenticate(""))
+        except Exception:
+            unlocked = False
+        if not unlocked or getattr(doc, "needs_pass", False):
+            try:
+                doc.close()
+            except Exception:
+                pass
+            raise EncryptedPdfError(
+                f"ENCRYPTED_PASSWORD_REQUIRED_PDF: '{pdf_path.name}' is password-locked and cannot be decrypted without a user password."
+            )
+    return doc
 
 
 _HIGH_PRIORITY_TOC_KWS = (
@@ -65,9 +102,11 @@ _LOW_PRIORITY_TOC_NOISE = (
 
 
 def sanitize_pdf_text(text: str) -> str:
-    """Strip PUA icon glyphs (\\uE000-\\uF8FF), normalize NBSP/line wraps cleanly for exact anchor matching."""
+    """Strip PUA icon glyphs (\\uE000-\\uF8FF), rejoin ASCII line-break hyphens (decou-\\npling), and normalize whitespace."""
     cleaned = _PUA_RE.sub(" ", text or "")
     cleaned = cleaned.replace("\u00a0", " ")
+    # Rejoin narrow-column word breaks like 'decou-\npling' -> 'decoupling' before collapsing newlines
+    cleaned = re.sub(r"(?<=[A-Za-z])-\s*\r?\n\s*(?=[A-Za-z])", "", cleaned)
     cleaned = re.sub(r"[ \t]*\r?\n[ \t]*", " ", cleaned)
     cleaned = re.sub(r" {2,}", " ", cleaned)
     return cleaned.strip()
@@ -103,14 +142,50 @@ def check_pdf_text_quality(pdf_path: Path, sample_pages: int = 10) -> dict[str, 
     }
 
 
+def _atomic_write_bytes(dest_path: Path, data: bytes) -> None:
+    """Atomically write bytes via a unique same-directory temp file + os.replace() to prevent concurrent partial writes."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.parent / f".{dest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, dest_path)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.03 * (attempt + 1))
+        if last_exc is not None:
+            # If another concurrent process already landed a valid file of identical size, accept it cleanly
+            if dest_path.exists() and dest_path.stat().st_size == len(data):
+                return
+            raise last_exc
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[str, Any]:
     """
     Download a datasheet PDF from either a direct PDF URL or an LCSC HTML datasheet page
-    (automatically extracting embedded atta.szlcsc.com PDF links). Validates text extractability.
+    (automatically extracting embedded atta.szlcsc.com PDF links). Validates text extractability
+    and writes atomically via temp file + os.replace().
     """
     if dest_path.exists() and dest_path.stat().st_size > 4096:
-        q = check_pdf_text_quality(dest_path)
-        return {"ok": q["is_usable_text_pdf"], "source": "cache", "path": str(dest_path), "quality": q}
+        try:
+            q = check_pdf_text_quality(dest_path)
+            return {"ok": q["is_usable_text_pdf"], "source": "cache", "path": str(dest_path), "quality": q}
+        except EncryptedPdfError as exc:
+            return {"ok": False, "error": str(exc), "path": str(dest_path)}
+        except ValueError:
+            pass  # Corrupt cache file -> re-fetch cleanly
 
     if not url or not url.strip():
         return {"ok": False, "error": "NO_DATASHEET_URL"}
@@ -135,8 +210,7 @@ def fetch_datasheet_pdf(url: str, dest_path: Path, timeout: int = 20) -> dict[st
         if not data.startswith(b"%PDF-"):
             return {"ok": False, "error": "RESPONSE_NOT_PDF", "url": url}
 
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(data)
+        _atomic_write_bytes(dest_path, data)
         q = check_pdf_text_quality(dest_path)
         if not q["is_usable_text_pdf"]:
             return {"ok": False, "error": "SCANNED_OR_GARBLED_PDF", "path": str(dest_path), "quality": q}
@@ -150,9 +224,27 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
     Return a compact, deduplicated TOC keyword index without dumping full pages into context.
     When a real manufacturer PDF lacks embedded TOC bookmarks (common in Chinese/older datasheets),
     automatically falls back to a lightweight per-page keyword index so the auditor can still jump
-    straight to pinout / layout / decoupling pages, and flags scanned/unextractable PDFs clearly.
+    straight to pinout / layout / decoupling pages, and flags scanned/encrypted/corrupt PDFs clearly.
     """
-    with _open_verified_pdf(pdf_path) as doc:
+    try:
+        doc = _open_verified_pdf(pdf_path)
+    except EncryptedPdfError as exc:
+        return {
+            "pdf_id": pdf_id,
+            "total_pages": 0,
+            "toc_matches": [],
+            "warning": "ENCRYPTED_PASSWORD_REQUIRED_PDF",
+            "error": str(exc),
+        }
+    except (FileNotFoundError, ValueError) as exc:
+        return {
+            "pdf_id": pdf_id,
+            "total_pages": 0,
+            "toc_matches": [],
+            "warning": "INVALID_OR_CORRUPT_PDF",
+            "error": str(exc),
+        }
+    with doc:
         total_pages = len(doc)
         toc = doc.get_toc()
         scored_hits: list[tuple[int, int, dict[str, Any]]] = []
@@ -198,20 +290,39 @@ def compact_pdf_toc_index(pdf_path: Path, pdf_id: str) -> dict[str, Any]:
 
 def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 10) -> dict[str, Any]:
     """
-    Full-text regex search across all pages with PUA glyph sanitization.
+    Full-text regex search across all pages with PUA glyph sanitization and ReDoS guard.
+    - Nested-quantifier ReDoS patterns or >256-char queries fall back safely to O(N) literal search.
     - Invalid regex syntax (e.g. 'VDD[3:0]' or '[unclosed') falls back safely to literal escaped search.
     - Multi-word plain queries returning 0 exact-phrase hits fall back to same-page ALL-terms matching.
     """
     match_mode = "regex"
-    try:
-        pat = re.compile(query, re.I)
-    except re.error:
-        pat = re.compile(re.escape(query), re.I)
-        match_mode = "literal_escaped_fallback"
+    if _is_redos_risk(query):
+        pat = re.compile(re.escape(query[:MAX_REGEX_QUERY_LEN]), re.I)
+        match_mode = "literal_redos_guard_fallback"
+    else:
+        try:
+            pat = re.compile(query, re.I)
+        except re.error:
+            pat = re.compile(re.escape(query), re.I)
+            match_mode = "literal_escaped_fallback"
 
     hits: list[dict[str, Any]] = []
     page_texts: list[str] = []
-    with _open_verified_pdf(pdf_path) as doc:
+    try:
+        doc = _open_verified_pdf(pdf_path)
+    except EncryptedPdfError as exc:
+        return {
+            "ok": False,
+            "pdf_id": pdf_id,
+            "query": query,
+            "match_mode": match_mode,
+            "total_pages": 0,
+            "hit_count": 0,
+            "hits": [],
+            "warning": "ENCRYPTED_PASSWORD_REQUIRED_PDF",
+            "error": str(exc),
+        }
+    with doc:
         total_pages = len(doc)
         for idx in range(total_pages):
             txt = sanitize_pdf_text(doc[idx].get_text())
@@ -251,7 +362,18 @@ def search_pdf_pages(pdf_path: Path, pdf_id: str, query: str, max_hits: int = 10
 def read_pdf_pages(pdf_path: Path, pdf_id: str, pages: list[int], max_chars_per_page: int = 4500) -> dict[str, Any]:
     """Read one or multiple pages in a single batched call with PUA/NBSP sanitization and explicit truncation flag."""
     out_pages: list[dict[str, Any]] = []
-    with _open_verified_pdf(pdf_path) as doc:
+    try:
+        doc = _open_verified_pdf(pdf_path)
+    except EncryptedPdfError as exc:
+        return {
+            "ok": False,
+            "pdf_id": pdf_id,
+            "total_pages": 0,
+            "pages": [],
+            "warning": "ENCRYPTED_PASSWORD_REQUIRED_PDF",
+            "error": str(exc),
+        }
+    with doc:
         total_pages = len(doc)
         for pg in pages:
             if 1 <= pg <= total_pages:

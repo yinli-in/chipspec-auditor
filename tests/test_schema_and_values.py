@@ -76,6 +76,16 @@ class TestSchemaAndValues(unittest.TestCase):
         for txt in ("100nF", "120R 1%", "STM32F103C8T6", "ENC28J60", "CON1"):
             self.assertFalse(is_dnp_text(txt), msg=f"False positive DNP: {txt}")
 
+    def test_round8_fullwidth_nfkc_values(self) -> None:
+        """Round 8: Fullwidth Chinese-IME digits/units normalize cleanly via NFKC."""
+        self.assertAlmostEqual(parse_resistance_ohm("５.１ｋΩ"), 5100.0)
+        self.assertAlmostEqual(parse_capacitance_uf("１００ｎＦ"), 0.1)
+        self.assertAlmostEqual(parse_resistance_ohm("４Ｋ７"), 4700.0)
+        self.assertAlmostEqual(parse_resistance_ohm("１０ｍΩ"), 0.01)
+        self.assertAlmostEqual(parse_resistance_ohm("１０ＭΩ"), 10e6)
+        self.assertAlmostEqual(parse_voltage_v("＋３Ｖ３"), 3.3)
+        self.assertTrue(is_dnp_text("１００ｎＦ（ＤＮＰ）"))
+
 
 if __name__ == "__main__":
     unittest.main()

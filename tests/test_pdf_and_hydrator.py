@@ -330,6 +330,52 @@ class TestPdfToolsAndHydrator(unittest.TestCase):
             self.assertTrue(ok_c)
             self.assertIn("100 nF capacitor", q_c or "")
 
+    def test_round8_encrypted_hyphen_redos_pdf_and_atomic_write(self) -> None:
+        """Round 8: Password-locked PDF graceful degradation, owner-only unlock, hyphen rejoin, ReDoS guard, and atomic PDF write."""
+        import time
+        from chipspec_auditor.pdf_tools import _atomic_write_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. User-password-locked PDF must degrade cleanly with warning (0 uncaught crashes)
+            p_locked = tdp / "LOCKED.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((54, 60), "Secret 100nF capacitor.")
+                doc.save(str(p_locked), encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="pw123", owner_pw="own123")
+
+            toc_l = compact_pdf_toc_index(p_locked, "LOCKED")
+            self.assertEqual(toc_l.get("warning"), "ENCRYPTED_PASSWORD_REQUIRED_PDF")
+            srch_l = search_pdf_pages(p_locked, "LOCKED", "capacitor")
+            self.assertFalse(srch_l.get("ok"))
+            self.assertEqual(srch_l.get("warning"), "ENCRYPTED_PASSWORD_REQUIRED_PDF")
+            rd_l = read_pdf_pages(p_locked, "LOCKED", [1])
+            self.assertFalse(rd_l.get("ok"))
+            self.assertEqual(rd_l.get("warning"), "ENCRYPTED_PASSWORD_REQUIRED_PDF")
+            self.assertEqual(extract_verbatim_from_page(p_locked, 1, "capacitor"), (False, None))
+
+            # 2. Owner-only permission-locked PDF + hyphenated line break ('decou-\npling') + ReDoS '(a+)+$' guard
+            p_perm = tdp / "PERM.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((54, 60), "Place local decou-\npling capacitor on VDD.\n" + "a" * 30 + "!")
+                doc.save(str(p_perm), encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="", owner_pw="own123")
+
+            srch_h = search_pdf_pages(p_perm, "PERM", "decoupling")
+            self.assertEqual(srch_h["hit_count"], 1)
+            ok_h, q_h = extract_verbatim_from_page(p_perm, 1, "decoupling capacitor")
+            self.assertTrue(ok_h)
+            self.assertIn("decoupling capacitor", q_h or "")
+
+            t0 = time.perf_counter()
+            srch_redos = search_pdf_pages(p_perm, "PERM", "(a+)+$")
+            self.assertLess(time.perf_counter() - t0, 0.5)
+            self.assertEqual(srch_redos["match_mode"], "literal_redos_guard_fallback")
+
+            # 3. Atomic write leaves no stray .tmp files
+            target = tdp / "ATOMIC.pdf"
+            _atomic_write_bytes(target, b"%PDF-1.7\nhello")
+            self.assertEqual(target.read_bytes(), b"%PDF-1.7\nhello")
+            self.assertEqual(list(tdp.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

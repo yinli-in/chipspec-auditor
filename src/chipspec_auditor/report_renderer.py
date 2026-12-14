@@ -35,6 +35,17 @@ def _format_evidence_compact(val: Any, max_len: int = 360) -> str:
     return s if len(s) <= max_len else s[:max_len] + "…"
 
 
+def _md_escape(val: Any, *, max_len: int | None = None) -> str:
+    """Sanitize arbitrary text for safe GFM Markdown tables (zero pipe/newline/code-fence/HTML injection)."""
+    s = "" if val is None else str(val)
+    if max_len is not None and len(s) > max_len:
+        s = s[:max_len] + "…"
+    s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s = s.replace("```", "'''").replace("`", "'")
+    s = s.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+    return s.strip()
+
+
 def _status_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
     counts = {"PASS": 0, "FAIL": 0, "NOT_IN_DATASHEET": 0, "UNKNOWN": 0}
     for f in findings:
@@ -59,33 +70,31 @@ def render_markdown_report(
     val_label = "PASSED" if val_ok is True else ("FAILED" if val_ok is False else "HYDRATED")
 
     lines = [
-        f"# ChipSpec-Auditor 三栏证据链体检报告 — {board}",
+        f"# ChipSpec-Auditor 三栏证据链体检报告 — {_md_escape(board)}",
         "",
-        f"> **校验状态**：`{val_label}` ｜ **总计**：`{len(findings)}` 项 ｜ "
+        f"> **校验状态**：`{_md_escape(val_label)}` ｜ **总计**：`{len(findings)}` 项 ｜ "
         f"**PASS**：`{counts['PASS']}` ｜ **FAIL**：`{counts['FAIL']}` ｜ "
         f"**NOT_IN_DATASHEET**：`{counts['NOT_IN_DATASHEET']}` ｜ **UNKNOWN**：`{counts['UNKNOWN']}` ｜ "
-        f"**PDF 逐字回填**：`{verified_cnt}` 条",
+        f"**PDF 逐字回填**：`{_md_escape(verified_cnt)}` 条",
         "",
         "| 任务 ID | 状态 | 原厂手册要求与逐字原话（Datasheet） | 工具工程基线（Baseline） | 确定性工具实测数据（Tool Evidence） |",
         "| :--- | :---: | :--- | :--- | :--- |",
     ]
     for f in findings:
-        tid = str(f.get("task_id", "")).replace("|", "\\|")
-        st = str(f.get("status", "UNKNOWN")).upper()
-        ds_req = str(f.get("datasheet_requirement") or "—").replace("\n", " ").replace("|", "\\|")
+        tid = _md_escape(f.get("task_id", ""))
+        st = _md_escape(str(f.get("status", "UNKNOWN")).upper())
+        ds_req = _md_escape(f.get("datasheet_requirement") or "—")
         pid = f.get("pdf_id")
         pg = f.get("datasheet_page")
-        quote = str(f.get("datasheet_verbatim_quote") or f.get("quote_anchor") or "").replace("\n", " ").replace("|", "\\|")
-        if quote and len(quote) > 180:
-            quote = quote[:180] + "…"
+        quote = _md_escape(f.get("datasheet_verbatim_quote") or f.get("quote_anchor") or "", max_len=180)
         ds_cell = ds_req
         if pid and pg:
             badge = "✓ 已逐字回填" if f.get("quote_verified") else "未回填"
-            ds_cell += f"<br><sub>`{pid}` p.{pg} ({badge})</sub>"
+            ds_cell += f"<br><sub>`{_md_escape(pid)}` p.{_md_escape(pg)} ({badge})</sub>"
         if quote:
             ds_cell += f"<br><sub>“{quote}”</sub>"
-        bl_cell = _format_baseline(f.get("engineering_baseline")).replace("\n", " ").replace("|", "\\|")
-        ev_cell = _format_evidence_compact(f.get("tool_evidence"), max_len=240).replace("\n", " ").replace("|", "\\|")
+        bl_cell = _md_escape(_format_baseline(f.get("engineering_baseline")))
+        ev_cell = _md_escape(_format_evidence_compact(f.get("tool_evidence"), max_len=240))
         lines.append(f"| `{tid}` | **{st}** | {ds_cell} | {bl_cell} | `{ev_cell}` |")
 
     if diff_summary:
@@ -93,10 +102,10 @@ def render_markdown_report(
             "",
             "## 改版前后毫米级复检对比（Before → After Diff）",
             "",
-            f"- **已清零问题**：`{diff_summary.get('resolved_count', 0)}` ｜ "
-            f"**新增回归**：`{diff_summary.get('regressed_count', 0)}` ｜ "
-            f"**剩余未解决**：`{diff_summary.get('remaining_issue_count', 0)}` ｜ "
-            f"**基线全清零**：`{diff_summary.get('all_baseline_issues_cleared', False)}`",
+            f"- **已清零问题**：`{_md_escape(diff_summary.get('resolved_count', 0))}` ｜ "
+            f"**新增回归**：`{_md_escape(diff_summary.get('regressed_count', 0))}` ｜ "
+            f"**剩余未解决**：`{_md_escape(diff_summary.get('remaining_issue_count', 0))}` ｜ "
+            f"**基线全清零**：`{_md_escape(diff_summary.get('all_baseline_issues_cleared', False))}`",
             "",
         ])
         deltas = diff_summary.get("distance_deltas_mm") or []
@@ -107,15 +116,15 @@ def render_markdown_report(
             ])
             for d in deltas:
                 lines.append(
-                    f"| `{d.get('task_id')}` | {d.get('before_nearest_mm')} | {d.get('after_nearest_mm')} | "
-                    f"`{d.get('delta_mm')}` | `{d.get('before_flag')}` → `{d.get('after_flag')}` |"
+                    f"| `{_md_escape(d.get('task_id'))}` | {_md_escape(d.get('before_nearest_mm'))} | {_md_escape(d.get('after_nearest_mm'))} | "
+                    f"`{_md_escape(d.get('delta_mm'))}` | `{_md_escape(d.get('before_flag'))}` → `{_md_escape(d.get('after_flag'))}` |"
                 )
         regs = diff_summary.get("regressed_flags") or []
         if regs:
             lines.append("")
             lines.append("**⚠ 检测到的改板回归项**：")
             for r in regs:
-                lines.append(f"- `{r.get('task_id')}`: `{r.get('before_flag')}` → **`{r.get('after_flag')}`**")
+                lines.append(f"- `{_md_escape(r.get('task_id'))}`: `{_md_escape(r.get('before_flag'))}` → **`{_md_escape(r.get('after_flag'))}`**")
 
     return "\n".join(lines) + "\n"
 
@@ -159,7 +168,7 @@ def render_html_report(
             quote_block = (
                 f'<div class="quote-box"><div class="quote-meta"><code>{html.escape(str(pid))}</code> '
                 f'p.{html.escape(str(pg))} {q_tag}</div>'
-                f'{f"<div class=quote-txt>“{q_snip}”</div>" if q_snip else ""}</div>'
+                f'{f"<div class=\"quote-txt\">“{q_snip}”</div>" if q_snip else ""}</div>'
             )
 
         bl_txt = html.escape(_format_baseline(f.get("engineering_baseline")))
@@ -199,13 +208,13 @@ def render_html_report(
           <div class="diff-head">
             <h2>改版前后毫米级复检对比（Before &rarr; After Diff）</h2>
             <span class="badge {'badge-pass' if cleared else 'badge-fail'}">
-              {'ALL BASELINE ISSUES CLEARED' if cleared else f"REGRESSED: {diff_summary.get('regressed_count', 0)} / REMAINING: {diff_summary.get('remaining_issue_count', 0)}"}
+              {'ALL BASELINE ISSUES CLEARED' if cleared else html.escape(f"REGRESSED: {diff_summary.get('regressed_count', 0)} / REMAINING: {diff_summary.get('remaining_issue_count', 0)}")}
             </span>
           </div>
           <div class="diff-kpis">
-            <span>已清零：<strong>{int(diff_summary.get('resolved_count', 0))}</strong></span>
-            <span>新增回归：<strong class="txt-fail">{int(diff_summary.get('regressed_count', 0))}</strong></span>
-            <span>剩余未解决：<strong>{int(diff_summary.get('remaining_issue_count', 0))}</strong></span>
+            <span>已清零：<strong>{html.escape(str(diff_summary.get('resolved_count', 0)))}</strong></span>
+            <span>新增回归：<strong class="txt-fail">{html.escape(str(diff_summary.get('regressed_count', 0)))}</strong></span>
+            <span>剩余未解决：<strong>{html.escape(str(diff_summary.get('remaining_issue_count', 0)))}</strong></span>
           </div>
           {f'<table class="diff-tbl"><thead><tr><th>任务 ID</th><th>改前距离</th><th>改后距离</th><th>变化 Δ</th><th>基线状态</th></tr></thead><tbody>{"".join(d_rows)}</tbody></table>' if d_rows else ''}
           {f'<div class="reg-box"><strong>⚠ 改板回归警报：</strong><ul>{reg_items}</ul></div>' if reg_items else ''}
@@ -277,7 +286,7 @@ def render_html_report(
     <div class="kpi"><div class="kpi-num c-fail">{counts['FAIL']}</div><div class="kpi-lbl">FAIL（违规/超基线）</div></div>
     <div class="kpi"><div class="kpi-num c-warn">{counts['NOT_IN_DATASHEET']}</div><div class="kpi-lbl">NOT_IN_DATASHEET（手册未规定）</div></div>
     <div class="kpi"><div class="kpi-num">{counts['UNKNOWN']}</div><div class="kpi-lbl">UNKNOWN（缺手册/待人工）</div></div>
-    <div class="kpi"><div class="kpi-num c-accent">{verified_cnt}</div><div class="kpi-lbl">PDF 逐字回填通过条数</div></div>
+    <div class="kpi"><div class="kpi-num c-accent">{html.escape(str(verified_cnt))}</div><div class="kpi-lbl">PDF 逐字回填通过条数</div></div>
   </div>
   <div class="filters">
     <button class="fbtn active" onclick="filterRows('ALL', this)">全部 ({len(findings)})</button>

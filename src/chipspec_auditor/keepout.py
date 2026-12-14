@@ -144,6 +144,50 @@ def _layer_matches(item_layer: int | None, target_layers: set[int]) -> bool:
     return item_layer in target_layers
 
 
+def _build_spatial_index(snapshot: ProjectSnapshot, cell_mil: float = 250.0) -> dict[str, Any]:
+    """Build a lightweight 2D spatial grid index for fast O(1)-average keepout zone queries on 100k+ trace boards."""
+    inv = 1.0 / cell_mil
+    trace_grid: dict[tuple[int, int], list[int]] = {}
+    for idx, t in enumerate(snapshot.traces):
+        hw = max(t.width_mil, 0.0) * 0.5
+        tx1 = (t.start_x_mil if t.start_x_mil <= t.end_x_mil else t.end_x_mil) - hw
+        tx2 = (t.end_x_mil if t.start_x_mil <= t.end_x_mil else t.start_x_mil) + hw
+        ty1 = (t.start_y_mil if t.start_y_mil <= t.end_y_mil else t.end_y_mil) - hw
+        ty2 = (t.end_y_mil if t.start_y_mil <= t.end_y_mil else t.start_y_mil) + hw
+        gx1, gx2 = int(math.floor(tx1 * inv)), int(math.floor(tx2 * inv))
+        gy1, gy2 = int(math.floor(ty1 * inv)), int(math.floor(ty2 * inv))
+        if (gx2 - gx1 + 1) * (gy2 - gy1 + 1) <= 64:
+            for gx in range(gx1, gx2 + 1):
+                for gy in range(gy1, gy2 + 1):
+                    trace_grid.setdefault((gx, gy), []).append(idx)
+        else:
+            trace_grid.setdefault((-999999, -999999), []).append(idx)
+
+    via_grid: dict[tuple[int, int], list[int]] = {}
+    for idx, v in enumerate(snapshot.vias):
+        vr = max(v.via_diameter_mil, 0.0) * 0.5
+        gx1, gx2 = int(math.floor((v.center_x_mil - vr) * inv)), int(math.floor((v.center_x_mil + vr) * inv))
+        gy1, gy2 = int(math.floor((v.center_y_mil - vr) * inv)), int(math.floor((v.center_y_mil + vr) * inv))
+        for gx in range(gx1, gx2 + 1):
+            for gy in range(gy1, gy2 + 1):
+                via_grid.setdefault((gx, gy), []).append(idx)
+
+    pad_grid: dict[tuple[int, int], list[tuple[Any, str, Any]]] = {}
+    for c in snapshot.components:
+        for pnum, pad in c.pads.items():
+            if pad.x_mil is None or pad.y_mil is None:
+                continue
+            gx, gy = int(math.floor(pad.x_mil * inv)), int(math.floor(pad.y_mil * inv))
+            pad_grid.setdefault((gx, gy), []).append((c, pnum, pad))
+
+    return {
+        "inv": inv,
+        "trace_grid": trace_grid,
+        "via_grid": via_grid,
+        "pad_grid": pad_grid,
+    }
+
+
 def inspect_region_keepout(
     snapshot: ProjectSnapshot,
     x1_mil: float,
@@ -157,6 +201,7 @@ def inspect_region_keepout(
     circle_center_mil: tuple[float, float] | None = None,
     circle_radius_mil: float | None = None,
     polygon_mil: list[tuple[float, float]] | None = None,
+    _spatial_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Zero-hallucination physical scan of traces, vias, copper pours, and component pads inside a PCB keepout region.
@@ -220,6 +265,32 @@ def inspect_region_keepout(
             return _point_in_polygon(px, py, polygon_mil)
         return (rx1 <= px <= rx2) and (ry1 <= py <= ry2)
 
+    if _spatial_index is not None:
+        inv = _spatial_index["inv"]
+        gx1, gx2 = int(math.floor(rx1 * inv)), int(math.floor(rx2 * inv))
+        gy1, gy2 = int(math.floor(ry1 * inv)), int(math.floor(ry2 * inv))
+        cand_t_ids: set[int] = set(_spatial_index["trace_grid"].get((-999999, -999999), ()))
+        cand_v_ids: set[int] = set()
+        cand_pads: list[tuple[Any, str, Any]] | None = []
+        tgrid = _spatial_index["trace_grid"]
+        vgrid = _spatial_index["via_grid"]
+        pgrid = _spatial_index["pad_grid"]
+        for gx in range(gx1, gx2 + 1):
+            for gy in range(gy1, gy2 + 1):
+                key = (gx, gy)
+                if key in tgrid:
+                    cand_t_ids.update(tgrid[key])
+                if key in vgrid:
+                    cand_v_ids.update(vgrid[key])
+                if key in pgrid:
+                    cand_pads.extend(pgrid[key])
+        cand_traces = [snapshot.traces[i] for i in sorted(cand_t_ids)]
+        cand_vias = [snapshot.vias[i] for i in sorted(cand_v_ids)]
+    else:
+        cand_traces = snapshot.traces
+        cand_vias = snapshot.vias
+        cand_pads = None
+
     intruding_lines = [
         {
             "id": t.trace_id,
@@ -229,7 +300,7 @@ def inspect_region_keepout(
             "end_mil": [t.end_x_mil, t.end_y_mil],
             "width_mil": t.width_mil,
         }
-        for t in snapshot.traces
+        for t in cand_traces
         if check_traces
         and _layer_matches(t.layer, layer_set)
         and _trace_hits(t)
@@ -242,7 +313,7 @@ def inspect_region_keepout(
             "center_mil": [v.center_x_mil, v.center_y_mil],
             "via_diameter_mil": v.via_diameter_mil,
         }
-        for v in snapshot.vias
+        for v in cand_vias
         if check_vias and _via_hits(v)
     ]
 
@@ -262,10 +333,8 @@ def inspect_region_keepout(
                 })
 
     pads_in_region = []
-    for c in snapshot.components:
-        for pnum, pad in c.pads.items():
-            if pad.x_mil is None or pad.y_mil is None:
-                continue
+    if cand_pads is not None:
+        for c, pnum, pad in cand_pads:
             if _layer_matches(pad.layer, layer_set) and _pad_hits(pad.x_mil, pad.y_mil):
                 pads_in_region.append({
                     "designator": c.designator,
@@ -274,6 +343,19 @@ def inspect_region_keepout(
                     "net": pad.net,
                     "pos_mil": [pad.x_mil, pad.y_mil],
                 })
+    else:
+        for c in snapshot.components:
+            for pnum, pad in c.pads.items():
+                if pad.x_mil is None or pad.y_mil is None:
+                    continue
+                if _layer_matches(pad.layer, layer_set) and _pad_hits(pad.x_mil, pad.y_mil):
+                    pads_in_region.append({
+                        "designator": c.designator,
+                        "kind": c.kind,
+                        "pad": pnum,
+                        "net": pad.net,
+                        "pos_mil": [pad.x_mil, pad.y_mil],
+                    })
 
     has_hard_intrusion = bool(
         intruding_lines
@@ -297,12 +379,20 @@ def inspect_region_keepout(
 
 
 def inspect_all_keepout_zones(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
+    if not snapshot.keepout_zones:
+        return []
+    sidx = (
+        _build_spatial_index(snapshot)
+        if (len(snapshot.keepout_zones) >= 2 and (len(snapshot.traces) + len(snapshot.vias)) >= 500)
+        else None
+    )
     return [
         inspect_region_keepout(
             snapshot, z.x1_mil, z.y1_mil, z.x2_mil, z.y2_mil, [z.layer],
             zone_id=z.zone_id, description=z.description, prohibit_types=z.prohibit_types,
             circle_center_mil=z.circle_center_mil, circle_radius_mil=z.circle_radius_mil,
             polygon_mil=z.polygon_mil,
+            _spatial_index=sidx,
         )
         for z in snapshot.keepout_zones
     ]

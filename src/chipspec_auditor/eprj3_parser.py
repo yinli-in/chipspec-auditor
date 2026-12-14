@@ -213,20 +213,35 @@ def _extract_symbol_pin_map(doc: dict[str, Any]) -> tuple[str, str, dict[str, st
     return uuid, title, pin_map
 
 
+_MULTI_UNIT_SUFFIX_RE = re.compile(r"^([A-Za-z_]+\d+)(?:[.:_-]\d+|[A-Za-z])$")
+
+
+def _base_designator(des: str) -> str:
+    """Strip multi-unit schematic sub-unit suffixes (e.g. 'U1.1', 'U1.2', 'U1:2', 'U1A', 'IC2B' -> 'U1', 'IC2')."""
+    s = (des or "").strip()
+    m = _MULTI_UNIT_SUFFIX_RE.match(s)
+    return m.group(1) if m else s
+
+
 def _collect_schematic_symbol_maps(
     proj_dir: Path,
-) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, str], dict[str, str]]:
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, list[str]], dict[str, list[str]]]:
     """
     Scan all schematic .esch2 sheets (covering both sch/**/*.esch2 and sheet/*.esch2) to collect:
     - symbols_by_uuid: {symbol_uuid: {pin_number: pin_name}}
     - symbols_by_title: {symbol_title: {pin_number: pin_name}}
-    - designator_to_symbol_uuid: {designator: symbol_uuid}
-    - device_to_symbol_uuid: {device_uuid: symbol_uuid}
+    - designator_to_symbol_uuids: {designator_or_base: [symbol_uuid, ...]} (merges multi-unit U1.1/U1.2/U1A/U1B!)
+    - device_to_symbol_uuids: {device_uuid: [symbol_uuid, ...]}
     """
     symbols_by_uuid: dict[str, dict[str, str]] = {}
     symbols_by_title: dict[str, dict[str, str]] = {}
-    designator_to_symbol_uuid: dict[str, str] = {}
-    device_to_symbol_uuid: dict[str, str] = {}
+    designator_to_symbol_uuids: dict[str, list[str]] = {}
+    device_to_symbol_uuids: dict[str, list[str]] = {}
+
+    def _add_unique(mapping: dict[str, list[str]], key: str, val: str) -> None:
+        lst = mapping.setdefault(key, [])
+        if val not in lst:
+            lst.append(val)
 
     esch_files = sorted(proj_dir.rglob("*.esch2"))
     for esch_file in esch_files:
@@ -253,10 +268,13 @@ def _collect_schematic_symbol_maps(
                     dev_uuid = attrs.get("Device", "").strip()
                     if sym_uuid:
                         if des:
-                            designator_to_symbol_uuid[des] = sym_uuid
+                            _add_unique(designator_to_symbol_uuids, des, sym_uuid)
+                            base_d = _base_designator(des)
+                            if base_d != des:
+                                _add_unique(designator_to_symbol_uuids, base_d, sym_uuid)
                         if dev_uuid:
-                            device_to_symbol_uuid[dev_uuid] = sym_uuid
-    return symbols_by_uuid, symbols_by_title, designator_to_symbol_uuid, device_to_symbol_uuid
+                            _add_unique(device_to_symbol_uuids, dev_uuid, sym_uuid)
+    return symbols_by_uuid, symbols_by_title, designator_to_symbol_uuids, device_to_symbol_uuids
 
 
 def _transform_local_pad(
@@ -418,17 +436,17 @@ def load_json_snapshot(json_path: str | Path) -> ProjectSnapshot:
                 dnp=bool(c.get("dnp")) or is_dnp_text(str(c["value"]) if c.get("value") is not None else None),
             )
         )
-    for ln in raw.get("lines", []):
+    for ln in (raw.get("lines") or raw.get("traces") or []):
         snap.traces.append(
             TraceSegment(
                 trace_id=str(ln["id"]),
                 net=str(ln.get("net", "")),
                 layer=int(ln.get("layer", 1)),
-                start_x_mil=float(ln["startX"]),
-                start_y_mil=float(ln["startY"]),
-                end_x_mil=float(ln["endX"]),
-                end_y_mil=float(ln["endY"]),
-                width_mil=float(ln.get("width", 0.0)),
+                start_x_mil=float(ln["startX"] if "startX" in ln else ln["start_x_mil"]),
+                start_y_mil=float(ln["startY"] if "startY" in ln else ln["start_y_mil"]),
+                end_x_mil=float(ln["endX"] if "endX" in ln else ln["end_x_mil"]),
+                end_y_mil=float(ln["endY"] if "endY" in ln else ln["end_y_mil"]),
+                width_mil=float(ln.get("width", ln.get("width_mil", 0.0))),
             )
         )
     for v in raw.get("vias", []):
@@ -552,9 +570,18 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 dev_uuid = attrs_s.get("Device", "").strip()
                 if sym_uuid:
                     if des:
-                        des_to_sym_uuid.setdefault(des, sym_uuid)
+                        lst = des_to_sym_uuid.setdefault(des, [])
+                        if sym_uuid not in lst:
+                            lst.append(sym_uuid)
+                        base_d = _base_designator(des)
+                        if base_d != des:
+                            lst_b = des_to_sym_uuid.setdefault(base_d, [])
+                            if sym_uuid not in lst_b:
+                                lst_b.append(sym_uuid)
                     if dev_uuid:
-                        dev_to_sym_uuid.setdefault(dev_uuid, sym_uuid)
+                        lst_d = dev_to_sym_uuid.setdefault(dev_uuid, [])
+                        if sym_uuid not in lst_d:
+                            lst_d.append(sym_uuid)
         elif dt == "FOOTPRINT":
             title = ""
             origin_x = 0.0
@@ -716,18 +743,25 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
         fp_uuid = attrs.get("Footprint") or dev_attrs.get("Footprint") or ""
         fp_info = footprints.get(fp_uuid, {})
 
-        # Resolve merged symbol pin map from schematic (.esch2) + PCB (.epcb2)
+        # Resolve merged symbol pin map from schematic (.esch2, including multi-unit U1.1/U1.2/U1A/U1B) + PCB (.epcb2)
         sym_pin_map: dict[str, str] = {}
         dev_uuid = attrs.get("Device", "")
-        for cand_uuid in (
-            attrs.get("Symbol", ""),
-            dev_attrs.get("Symbol", ""),
-            des_to_sym_uuid.get(des, ""),
-            dev_to_sym_uuid.get(dev_uuid, ""),
+        cand_uuids: list[str] = []
+        for single in (attrs.get("Symbol", ""), dev_attrs.get("Symbol", "")):
+            if single and single not in cand_uuids:
+                cand_uuids.append(single)
+        for seq in (
+            des_to_sym_uuid.get(des, []),
+            des_to_sym_uuid.get(_base_designator(des), []),
+            dev_to_sym_uuid.get(dev_uuid, []),
         ):
-            if cand_uuid and cand_uuid in symbols_by_uuid:
-                sym_pin_map = symbols_by_uuid[cand_uuid]
-                break
+            for u in seq:
+                if u and u not in cand_uuids:
+                    cand_uuids.append(u)
+        for cand_uuid in cand_uuids:
+            if cand_uuid in symbols_by_uuid:
+                for pnum_k, pname_v in symbols_by_uuid[cand_uuid].items():
+                    sym_pin_map.setdefault(pnum_k, pname_v)
         if not sym_pin_map:
             dev_title = str(dev_meta.get("title", ""))
             mfr_part = str(dev_attrs.get("Manufacturer Part", ""))
@@ -738,7 +772,8 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
 
         cx, ok_x = _safe_float(cp.get("x"), 0.0)
         cy, ok_y = _safe_float(cp.get("y"), 0.0)
-        angle, ok_a = _safe_float(cp.get("angle"), 0.0)
+        raw_angle = cp.get("angle") if cp.get("angle") is not None else cp.get("rotation")
+        angle, ok_a = _safe_float(raw_angle, 0.0)
         layer_id, ok_l = _safe_int(cp.get("layerId"), 1)
         if not (ok_x and ok_y and ok_a and ok_l):
             snapshot.warnings.append(f"Malformed transform fields on component {des} ({cid}); defaulted invalid values.")

@@ -9,6 +9,7 @@ from .tool_registry import dispatch_tool, list_mcp_tools
 SERVER_NAME = "chipspec-auditor"
 SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+MAX_CONTENT_LENGTH_BYTES = 32 * 1024 * 1024  # 32 MiB anti-OOM frame cap
 
 
 def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -133,9 +134,17 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
                 if b":" in hdr_line:
                     hk, hv = hdr_line.decode("ascii", errors="ignore").split(":", 1)
                     headers[hk.strip().lower()] = hv.strip()
-            length = int(headers.get("content-length", "0"))
+            raw_len = headers.get("content-length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError(f"Invalid Content-Length header: {raw_len!r}") from exc
             if length <= 0:
-                return None, "content-length"
+                raise ValueError(f"Content-Length must be positive (got {length}).")
+            if length > MAX_CONTENT_LENGTH_BYTES:
+                raise ValueError(
+                    f"Content-Length {length} exceeds safety cap ({MAX_CONTENT_LENGTH_BYTES} bytes); rejected to prevent OOM."
+                )
             body = _read_exact(stream, length)
             if len(body) < length:
                 return None, "content-length"
@@ -170,6 +179,8 @@ def serve_stdio(in_stream: BinaryIO | None = None, out_stream: BinaryIO | None =
                 "error": {"code": -32700, "message": f"Parse error: {exc}"},
             }
             _write_message(writer, err_resp, "ndjson")
+            if "exceeds safety cap" in str(exc) or "must be positive" in str(exc):
+                break
             continue
         except EOFError:
             break

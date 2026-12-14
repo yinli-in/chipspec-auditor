@@ -586,6 +586,78 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
             bad = dispatch_tool("render_audit_report", {"report_path": str(tdp / "nope.json"), "out_path": str(tdp / "x.html")})
             self.assertFalse(bad["ok"])
 
+    def test_round8_xss_md_injection_devil_path_and_mcp_malicious_frames(self) -> None:
+        """Round 8: HTML/Markdown XSS & table injection immunity, special Windows paths, and MCP anti-OOM malicious frames."""
+        from chipspec_auditor.report_renderer import render_html_report, render_markdown_report
+
+        # 1. HTML XSS + Markdown table/code-fence injection immunity
+        evil_report = {
+            "board_name": '<script>alert(1)</script> | `title`',
+            "summary": {"verified": '<script>kpi()</script>'},
+            "findings": [
+                {
+                    "task_id": 'U1_"><img src=x onerror=alert(1)>',
+                    "status": "FAIL",
+                    "pdf_id": "</script><script>evil()</script>",
+                    "datasheet_page": 1,
+                    "datasheet_requirement": "Must tie | pin\n```js\nalert(1)\n``` <script>x()</script>",
+                    "engineering_baseline": '5.0mm "><svg onload=1> | \nbreak',
+                    "tool_evidence": {"net": "<script>z()</script>", "k": "a|b\nc"},
+                    "datasheet_verbatim_quote": "</script><img src=x onerror=1>",
+                    "quote_verified": True,
+                    "reasoning": '<b>bold</b> | line2\nline3',
+                }
+            ],
+        }
+        evil_diff = {
+            "all_baseline_issues_cleared": False,
+            "resolved_count": 0,
+            "regressed_count": '<img src=x onerror=1>',
+            "remaining_issue_count": '<script>d()</script>',
+            "distance_deltas_mm": [{"task_id": "T1|<script>", "before_nearest_mm": 8.0, "after_nearest_mm": 9.0, "delta_mm": 1.0, "before_flag": "A", "after_flag": "<b>B</b>"}],
+            "regressed_flags": [{"task_id": "T1", "before_flag": "PASS", "after_flag": "<svg onload=1>"}],
+        }
+        html_out = render_html_report(evil_report, evil_diff)
+        body_part = html_out.split("<script>\nfunction filterRows")[0]
+        for bad_tok in ("<script", "</script", "<img ", "<svg ", "<b>"):
+            self.assertNotIn(bad_tok, body_part)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body_part)
+
+        md_out = render_markdown_report(evil_report, evil_diff)
+        self.assertNotIn("<script", md_out)
+        self.assertNotIn("```", md_out)
+        main_tbl_rows = [ln for ln in md_out.split("## 改版前后")[0].splitlines() if ln.startswith("|")]
+        self.assertEqual(len(main_tbl_rows), 3)  # header + separator + 1 intact row
+
+        # 2. Special Windows devil path with Chinese + spaces + # & % () '
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        with tempfile.TemporaryDirectory() as td:
+            devil_dir = Path(td) / "测试板 #1 (Rev&2) 'final'"
+            devil_dir.mkdir(parents=True)
+            snap_p = devil_dir / "board #1 (Rev&2) 'final'.json"
+            snap_p.write_text(json.dumps({"board_name": "devil", "components": []}), encoding="utf-8")
+            rep_p = devil_dir / "rep #1.json"
+            rep_p.write_text(json.dumps(evil_report, ensure_ascii=False), encoding="utf-8")
+            out_h = devil_dir / "out #1.html"
+            r1 = subprocess.run([sys.executable, "-m", "chipspec_auditor", "discover", "--project", str(snap_p)], capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            r2 = subprocess.run([sys.executable, "-m", "chipspec_auditor", "render-report", "--report", str(rep_p), "--out", str(out_h)], capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            self.assertTrue(out_h.exists())
+
+        # 3. MCP malicious frames: negative CL (-5), huge CL (999999999 anti-OOM), truncated EOF
+        for raw, expect_err in [
+            (b"Content-Length: -5\r\n\r\n", True),
+            (b"Content-Length: 999999999\r\n\r\n{\"jsonrpc\":\"2.0\"}", True),
+            (b"Content-Length: 200\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1", False),
+        ]:
+            proc = subprocess.run([sys.executable, "-m", "chipspec_auditor", "mcp-serve"], input=raw, capture_output=True, env=env, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            if expect_err:
+                resp = json.loads(proc.stdout.decode("utf-8").strip())
+                self.assertEqual(resp["error"]["code"], -32700)
+
 
 if __name__ == "__main__":
     unittest.main()

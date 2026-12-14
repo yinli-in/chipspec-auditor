@@ -113,6 +113,58 @@ def _is_power_rail_net(net: str) -> bool:
     )
 
 
+def _get_net_index(snapshot: ProjectSnapshot) -> dict[str, Any]:
+    """
+    Build (and cache per snapshot) O(N) net-to-components indices so 3,000+ part / 50+ IC boards
+    avoid O(ICs * pins * N_parts) quadratic rescans in decoupling, 2-hop, and resistor lookups.
+    """
+    fp = (len(snapshot.components), sum(len(c.pads) for c in snapshot.components))
+    cached = getattr(snapshot, "_chipspec_net_index", None)
+    if cached is not None and cached[0] == fp:
+        return cached[1]
+
+    by_net: dict[str, list[ComponentInfo]] = {}
+    caps_by_net: dict[str, list[ComponentInfo]] = {}
+    res_by_net: dict[str, list[ComponentInfo]] = {}
+    beads_by_net: dict[str, list[ComponentInfo]] = {}
+    for c in snapshot.components:
+        seen_nets: set[str] = set()
+        for pad in c.pads.values():
+            n = pad.net
+            if n and n not in seen_nets:
+                seen_nets.add(n)
+                by_net.setdefault(n, []).append(c)
+        if len(c.pads) == 2:
+            if c.is_capacitor:
+                for n in seen_nets:
+                    caps_by_net.setdefault(n, []).append(c)
+            if c.is_resistor:
+                for n in seen_nets:
+                    res_by_net.setdefault(n, []).append(c)
+            if not c.dnp:
+                des_u = c.designator.upper()
+                meta = f"{c.manufacturer_part or ''} {c.value_raw or ''} {c.footprint_name or ''}".lower()
+                if (
+                    c.kind == "IND"
+                    or des_u.startswith(("FB", "L", "BD"))
+                    or any(k in meta for k in ("ferrite", "bead", "磁珠", "电感"))
+                ):
+                    for n in seen_nets:
+                        beads_by_net.setdefault(n, []).append(c)
+
+    idx = {
+        "by_net": by_net,
+        "caps_by_net": caps_by_net,
+        "res_by_net": res_by_net,
+        "beads_by_net": beads_by_net,
+    }
+    try:
+        setattr(snapshot, "_chipspec_net_index", (fp, idx))
+    except Exception:
+        pass
+    return idx
+
+
 def get_net_2hop_subgraph(
     snapshot: ProjectSnapshot,
     net_name: str,
@@ -123,11 +175,12 @@ def get_net_2hop_subgraph(
 ) -> dict[str, Any]:
     if not net_name:
         return {"net": "", "hop1": [], "hop2": {}}
+    net_idx = _get_net_index(snapshot)["by_net"]
     hop1: list[dict[str, Any]] = []
     secondary_nets: set[str] = set()
     secondary_power_rails: set[str] = set()
 
-    for c in snapshot.components:
+    for c in net_idx.get(net_name, ()):
         if exclude_designator and c.designator == exclude_designator:
             continue
         mp = [pnum for pnum, p in c.pads.items() if p.net == net_name]
@@ -159,7 +212,7 @@ def get_net_2hop_subgraph(
 
     for snet in sorted(secondary_nets):
         peers = []
-        for c in snapshot.components:
+        for c in net_idx.get(snet, ()):
             mp = [pnum for pnum, p in c.pads.items() if p.net == snet]
             if mp:
                 # Only include matching pads + up to 4 connected neighbor pads (never dump 1700-pin CPUs!)
@@ -203,10 +256,9 @@ def find_caps_to_gnd(
     def _is_ref_gnd(n: str) -> bool:
         return is_gnd_net(n) or (n in gnd_extra)
 
+    caps_idx = _get_net_index(snapshot)["caps_by_net"]
     found: list[dict[str, Any]] = []
-    for c in snapshot.components:
-        if not c.is_capacitor or len(c.pads) != 2:
-            continue
+    for c in caps_idx.get(net_name, ()):
         if only_dnp and not c.dnp:
             continue
         if (not only_dnp) and c.dnp:
@@ -237,18 +289,8 @@ def _find_ferrite_bead_supply(snapshot: ProjectSnapshot, net_name: str) -> dict[
     """Detect ferrite-bead / inductor isolated analog supply feeding net_name from a recognized power rail."""
     if not net_name or is_gnd_net(net_name):
         return None
-    for c in snapshot.components:
-        if c.dnp or len(c.pads) != 2:
-            continue
-        des_u = c.designator.upper()
-        meta = f"{c.manufacturer_part or ''} {c.value_raw or ''} {c.footprint_name or ''}".lower()
-        is_bead = (
-            c.kind == "IND"
-            or des_u.startswith(("FB", "L", "BD"))
-            or any(k in meta for k in ("ferrite", "bead", "磁珠", "电感"))
-        )
-        if not is_bead:
-            continue
+    beads_idx = _get_net_index(snapshot)["beads_by_net"]
+    for c in beads_idx.get(net_name, ()):
         p_vals = list(c.pads.values())
         n0, n1 = p_vals[0].net, p_vals[1].net
         other = None
@@ -284,10 +326,9 @@ def _find_resistors_between_nets(
     def _is_gnd(n: str) -> bool:
         return is_gnd_net(n) or (n.strip().upper() in gnd_extra)
 
+    res_idx = _get_net_index(snapshot)["res_by_net"]
     found: list[dict[str, Any]] = []
-    for c in snapshot.components:
-        if not c.is_resistor or len(c.pads) != 2:
-            continue
+    for c in res_idx.get(net_a, ()):
         if only_dnp and not c.dnp:
             continue
         if (not only_dnp) and c.dnp:
@@ -323,6 +364,7 @@ def _find_diff_termination_resistors(
     neg_net: str,
     *,
     max_hops: int = 3,
+    only_dnp: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Find differential bus termination resistors (e.g. 120Ohm CAN/RS485) both directly between
@@ -361,8 +403,8 @@ def _find_diff_termination_resistors(
 
     while frontier:
         p_net, n_net, via_path, depth = frontier.pop(0)
-        # 1. Direct resistors bridging current pair (p_net, n_net) (populated only!)
-        for r in _find_resistors_between_nets(snapshot, p_net, n_net):
+        # 1. Direct resistors bridging current pair (p_net, n_net)
+        for r in _find_resistors_between_nets(snapshot, p_net, n_net, only_dnp=only_dnp):
             if r["designator"] in seen_res:
                 continue
             seen_res.add(r["designator"])
@@ -372,9 +414,13 @@ def _find_diff_termination_resistors(
             r_out["bridged_nets"] = [p_net, n_net]
             results.append(r_out)
 
-        # 2. Switchable termination: 2-pin resistor (>=50Ohm, non-DNP) + 2-pin jumper/switch in series between (p_net, n_net)
+        # 2. Switchable termination: 2-pin resistor (>=50Ohm) + 2-pin jumper/switch in series between (p_net, n_net)
         for c in snapshot.components:
-            if not c.is_resistor or c.dnp or len(c.pads) != 2 or c.designator in seen_res:
+            if not c.is_resistor or len(c.pads) != 2 or c.designator in seen_res:
+                continue
+            if only_dnp and not c.dnp:
+                continue
+            if (not only_dnp) and c.dnp:
                 continue
             r_ohm_cand = parse_resistance_ohm(c.value_raw)
             if r_ohm_cand is not None and r_ohm_cand < 50.0:
@@ -521,10 +567,9 @@ def _find_pullup_resistors_to_power(
     """Find 2-pin resistors pulling net_name up to any recognized power rail (excluding DNP by default)."""
     if not net_name:
         return []
+    res_idx = _get_net_index(snapshot)["res_by_net"]
     found: list[dict[str, Any]] = []
-    for c in snapshot.components:
-        if not c.is_resistor or len(c.pads) != 2:
-            continue
+    for c in res_idx.get(net_name, ()):
         if only_dnp and not c.dnp:
             continue
         if (not only_dnp) and c.dnp:
@@ -756,7 +801,7 @@ def discover_ic_tasks(
             p_pos, n_pos = diff_pair_nets[pos_k]
             p_neg, n_neg = diff_pair_nets[neg_k]
             term_res = _find_diff_termination_resistors(snapshot, n_pos, n_neg) if (n_pos and n_neg) else []
-            dnp_term = _find_resistors_between_nets(snapshot, n_pos, n_neg, only_dnp=True) if (n_pos and n_neg) else []
+            dnp_term = _find_diff_termination_resistors(snapshot, n_pos, n_neg, only_dnp=True) if (n_pos and n_neg) else []
             bus_task: dict[str, Any] = {
                 "task_id": f"{ic.designator}_{bus_label}_DIFF_BUS",
                 "category": "industrial_bus_interface",
@@ -980,7 +1025,24 @@ def discover_ic_tasks(
                     },
                 })
                 continue
-            if not is_gnd_net(net) and net not in ic_gnd_nets:
+            if is_gnd_net(net):
+                # Power supply pin wired directly to GND (critical short unless optional reference/unused VBAT)
+                if not re.match(r"^(?:VREF|AREF|VBAT\d*|V3)$", s_base, re.I):
+                    tasks.append({
+                        "task_id": f"{ic.designator}_PIN{pnum}_{sname}_POWER_SHORT",
+                        "category": "power_decoupling",
+                        "pin": pnum,
+                        "symbol": sname,
+                        "net": net,
+                        "power_shorted_to_gnd": True,
+                        "caps_to_gnd": [],
+                        "layout_baseline": {
+                            "deterministic_layout_flag": "POWER_PIN_SHORTED_TO_GND",
+                            "baseline_note": f"Power pin {sname} is tied directly to GND net '{net}'; verify intentional disable or severe power-to-GND short.",
+                        },
+                    })
+                continue
+            if net not in ic_gnd_nets:
                 caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets)
                 dnp_caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets, only_dnp=True)
                 bead_supply = _find_ferrite_bead_supply(snapshot, net)
