@@ -111,11 +111,12 @@ _CONN_DESIGNATOR_RE = re.compile(
 _MECH_CONN_ONLY_KEYWORDS = (
     "pinheader", "pin2x", "pin1x", "phonejack", "ddr4", "ddr3", "dimm",
     "rj45", "wafer", "jst-", "xh2.54", "ph2.0", "header 2x", "header_2",
-    "db2e", "kf301", "kf2edg", "kf128", "phoenix", "terminal",
+    "db2e", "kf301", "kf2edg", "kf128", "phoenix", "terminal", "btb-", "board-to-board",
 )
 _SURGE_DIODE_ONLY_KEYWORDS = (
     "3r090", "gdt", "gas discharge", "tvs", "esd", "smbj", "smaj", "smcj", "pesd",
     "b5819", "ss34", "sk106", "schottky", "diode", "rectifier", "sod-", "sma(", "smb(", "smc(",
+    "bsmd", "ptc", "fuse", "ant3216", "antenna", "ftc2520", "inductor", "电感", "保险丝", "天线",
 )
 _CONN_META_KEYWORDS = (
     *_MECH_CONN_ONLY_KEYWORDS,
@@ -125,7 +126,10 @@ _DISCRETE_DESIGNATOR_RE = re.compile(r"^(?:Q|VT|MOS|D|TVS|ESD|DZ|SW|KEY|BTN|S|FB
 _IC_DESIGNATOR_RE = re.compile(r"^(?:U|IC|AU|SU|PU|DU|MCU|CPU|SOC)\d+", re.I)
 
 
-_GRAPHIC_ONLY_KEYWORDS = ("二维码", "qrcode", "qr_code", "logo", "fiducial", "markpoint", "silkscreen")
+_GRAPHIC_ONLY_KEYWORDS = (
+    "二维码", "qrcode", "qr_code", "logo", "fiducial", "markpoint", "silkscreen",
+    "螺丝", "screw", "standoff", "mounting",
+)
 
 
 def _infer_component_kind(
@@ -160,7 +164,10 @@ def _infer_component_kind(
             return "OTHER"
         if any(kw in part_fp_blob for kw in _MECH_CONN_ONLY_KEYWORDS):
             return "CONN"
-        if pad_count <= 3 and any(kw in meta_blob for kw in _SURGE_DIODE_ONLY_KEYWORDS):
+        if pad_count <= 3 and (
+            any(kw in meta_blob for kw in _SURGE_DIODE_ONLY_KEYWORDS)
+            or bool(dev_attrs.get("Inductance"))
+        ):
             return "OTHER"
         return "IC"
     if any(kw in meta_blob for kw in _CONN_META_KEYWORDS):

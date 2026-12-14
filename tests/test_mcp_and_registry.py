@@ -473,6 +473,56 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
             resolved = cli._default_spec_dir()
         self.assertEqual(resolved, bundled)
 
+    def test_round6_mcp_all_10_tools_schema_alignment_and_full_pipeline_subprocess(self) -> None:
+        """Strictly validate all 10 tool schemas/defaults and run full discover->inspect->search->read->hydrate->diff over live mcp-serve."""
+        self.assertEqual(len(TOOL_SPECS), 10)
+        by_name = {s["name"]: s for s in TOOL_SPECS}
+        for name, spec in by_name.items():
+            schema = spec["inputSchema"]
+            self.assertEqual(schema.get("type"), "object", msg=name)
+            self.assertIsInstance(schema.get("properties"), dict, msg=name)
+            self.assertIsInstance(schema.get("required"), list, msg=name)
+            for req in schema["required"]:
+                self.assertIn(req, schema["properties"], msg=f"{name} missing req {req}")
+        # Verify critical default/field alignment between tool_registry.py and CLI/handlers
+        self.assertEqual(by_name["search_pdf_pages"]["inputSchema"]["properties"]["max_hits"]["default"], 10)
+        self.assertEqual(by_name["read_pdf_pages"]["inputSchema"]["properties"]["max_chars_per_page"]["default"], 4500)
+        self.assertIn("prohibit_types", by_name["inspect_region_keepout"]["inputSchema"]["properties"])
+
+        # Live mcp-serve subprocess full pipeline over NDJSON
+        ex_c1 = REPO_ROOT / "examples" / "case1_power_ldo_faults"
+        sample_pdfs = REPO_ROOT / "examples" / "sample_pdfs"
+        calls = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "discover_board", "arguments": {"project": str(ex_c1 / "before_faults.json")}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "inspect_ic_context", "arguments": {"project": str(ex_c1 / "before_faults.json"), "designators": ["U1", "U9"], "pdf_dir": str(sample_pdfs)}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "search_pdf_pages", "arguments": {"pdf_dir": str(sample_pdfs), "pdf_id": "SAMPLE_TLV75733", "query": "capacitor"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "read_pdf_pages", "arguments": {"pdf_dir": str(sample_pdfs), "pdf_id": "SAMPLE_TLV75733", "pages": [1]}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "hydrate_audit_report", "arguments": {"draft_path": str(ex_c1 / "sample_draft_report.json"), "pdf_dir": str(sample_pdfs)}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "diff_audit_snapshots", "arguments": {"before_project": str(ex_c1 / "before_faults.json"), "after_project": str(ex_c1 / "after_fixed.json")}}},
+        ]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        payload = ("\n".join(json.dumps(m, ensure_ascii=False) for m in calls) + "\n").encode("utf-8")
+        proc = subprocess.run([sys.executable, "-m", "chipspec_auditor", "mcp-serve"], input=payload, capture_output=True, env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        resps = [json.loads(line.decode("utf-8")) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(resps), 8)
+        self.assertEqual(len(resps[1]["result"]["tools"]), 10)
+        disc_out = json.loads(resps[2]["result"]["content"][0]["text"])
+        self.assertIn("i2c_bus_checks", disc_out)
+        self.assertIn("usb_typec_checks", disc_out)
+        search_out = json.loads(resps[4]["result"]["content"][0]["text"])
+        self.assertGreaterEqual(search_out["hit_count"], 1)
+        read_out = json.loads(resps[5]["result"]["content"][0]["text"])
+        self.assertEqual(len(read_out["pages"]), 1)
+        hyd_out = json.loads(resps[6]["result"]["content"][0]["text"])
+        self.assertTrue(hyd_out["summary"]["validation_passed"])
+        diff_out = json.loads(resps[7]["result"]["content"][0]["text"])
+        self.assertTrue(diff_out["all_baseline_issues_cleared"])
+        self.assertIn("component_changes", diff_out)
+
 
 if __name__ == "__main__":
     unittest.main()

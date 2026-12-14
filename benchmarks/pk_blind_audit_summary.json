@@ -144,6 +144,20 @@
       "three_vendor_verbatim_backfill": "44/44 (100%, 0 failed, 0 honesty errors)",
       "clean_venv_wheel_install_no_pythonpath": "PASS (8/8 console script commands + 41/41 unit tests after bundling data/chipspecs into wheel)",
       "notes": "Round 5 exposed and fixed: non-editable wheel missing bundled chipspecs/schemas, native .epro2 offline stream + multi-PCB ranking, two-pass ATTR-before-PIN symbol resolution, multi-hop 120Ohm bus termination penetrating 4-pin common-mode chokes & series protection, industrial pin roles (VCAP/TOCAP/EXRES/ON-OFF/FEEDBACK/VOUT(TAB)/XTAL_OSC/floating power), prefixed rail ties (GL_5V/GL_GND), bare VREF advisory flag, and CLI search-pdf --max-hits default sync (5 -> 10)."
+    },
+    {
+      "board": "dreamnotenough/wish2board (B22 I2C ADC+DAC+USB-C 41 parts & AF I2C OLED) + easyeda/easyeda-viewer (RA6E2/H610/X86-PC .epro2==.eprj3 pairs + ESP32S31.epro2 291 parts)",
+      "date": "2026-12-14",
+      "epro2_vs_eprj3_pad_parity": "3/3 official boards (RA6E2 35p, H610 1060p, X86-PC 1066p): 0 component/kind/net/symbol/coord/task diffs across 2,161 parts, 70,526 traces, and 939 tasks",
+      "b22_triple_vendor_e2e_blind_audit": {
+        "gemini_flash": {"cli_calls": 16, "verified_quotes": "15/15", "failed_quotes": 0, "status_counts": {"PASS": 14, "NOT_IN_DATASHEET": 2, "FAIL": 0}},
+        "deepseek_v4_flash_via_codex": {"cli_calls": 12, "verified_quotes": "15/15", "failed_quotes": 0, "status_counts": {"PASS": 12, "NOT_IN_DATASHEET": 3, "FAIL": 1}},
+        "claude_opus_5_5": {"cli_calls": 12, "verified_quotes": "14/14", "failed_quotes": 0, "status_counts": {"PASS": 13, "NOT_IN_DATASHEET": 2, "UNKNOWN": 1, "FAIL": 0}}
+      },
+      "b22_flash_vs_claude_ic_i2c_agreement": "15/15 (100.0%, 0 false-positive FAIL)",
+      "b22_three_vendor_verbatim_backfill": "44/44 (100%, 0 failed, 0 schema/honesty errors)",
+      "mcp_10_tool_schema_and_live_8step_pipeline": "PASS (all 10 schemas aligned + live mcp-serve subprocess discover->inspect->search->read->hydrate->diff verified)",
+      "notes": "Round 6 exposed and fixed: I2C pull-up detection with parallel R_eq & wrong-pulldown check, V33/V50 rail recognition eliminating false MISSING_PULLUP, SPI Flash /WP /HOLD /CS, USB 2.0 D+/D- series-R & ESD, analog VIO/DACVREF/ADCVREF, screw/inductor/BTB non-IC filter, 5 complex diff_audit_snapshots regressions (same-distance cap shrink, parallel HF cap removal, keepout outer-pour filter, EN/USB-C/I2C/SPI regressions, component_changes), tool_registry search_pdf_pages max_hits default drift (5->10), PDF control-char sanitization, and 1k-20kOhm honesty guard."
     }
   ]
 }

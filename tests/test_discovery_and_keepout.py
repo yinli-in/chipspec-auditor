@@ -802,6 +802,174 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
         self.assertNotIn("layout_baseline", by_ic["U26"]["U26_PIN5_EN_CTRL"])
         self.assertIn("U24_PIN2_VOUT(TAB)_DECOUPLING", by_ic["U24"])
 
+    def test_round6_i2c_pullup_parallel_req_spi_flash_usb_diff_analog_and_diff_regressions(self) -> None:
+        """Round 6: I2C parallel R_eq/pulldown, SPI Flash /WP /HOLD /CS, USB D+/D-, analog VREF, .epro2==.eprj3 parity, and 5 diff_audit_snapshots regressions."""
+        import zipfile
+        from chipspec_auditor.discovery import diff_audit_snapshots
+
+        # 1. I2C parallel pull-ups (10k || 10k = 5000Ohm on V33), missing pull-up, wrong pulldown, out-of-range 100k
+        u_i2c_ok = ComponentInfo(
+            primitive_id="i1", designator="U1", manufacturer_part="GENERIC_SENS", kind="IC",
+            pads={
+                "1": PadInfo("1", "V33", 0.0, 0.0, 1, "cli_rotated", "VIO"),
+                "2": PadInfo("2", "I2C1_SDA", 0.0, 20.0, 1, "cli_rotated", "SDA"),
+                "3": PadInfo("3", "I2C1_SCL", 0.0, 40.0, 1, "cli_rotated", "SCL"),
+                "4": PadInfo("4", "GND", 0.0, 60.0, 1, "cli_rotated", "GND"),
+            },
+        )
+        u_i2c_bad = ComponentInfo(
+            primitive_id="i2", designator="U2", manufacturer_part="GENERIC_ADC", kind="IC",
+            pads={
+                "1": PadInfo("1", "V33", 200.0, 0.0, 1, "cli_rotated", "DACVREF"),
+                "2": PadInfo("2", "I2C2_SDA", 200.0, 20.0, 1, "cli_rotated", "SDA"),
+                "3": PadInfo("3", "I2C2_SCL", 200.0, 40.0, 1, "cli_rotated", "SCL"),
+                "4": PadInfo("4", "I2C3_SDA", 200.0, 60.0, 1, "cli_rotated", "I2C2_SDA"),
+                "5": PadInfo("5", "I2C3_SCL", 200.0, 80.0, 1, "cli_rotated", "I2C2_SCL"),
+            },
+        )
+        r_pu1 = ComponentInfo(primitive_id="rp1", designator="R1", value_raw="10k", kind="RES", pads={"1": PadInfo("1", "I2C1_SDA", 20.0, 20.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 40.0, 20.0, 1, "cli_rotated")})
+        r_pu2 = ComponentInfo(primitive_id="rp2", designator="R2", value_raw="10k", kind="RES", pads={"1": PadInfo("1", "I2C1_SDA", 20.0, 30.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 40.0, 30.0, 1, "cli_rotated")})
+        r_pu_scl = ComponentInfo(primitive_id="rp3", designator="R3", value_raw="4.7k", kind="RES", pads={"1": PadInfo("1", "I2C1_SCL", 20.0, 40.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 40.0, 40.0, 1, "cli_rotated")})
+        r_pd_bad = ComponentInfo(primitive_id="rpd", designator="R4", value_raw="4.7k", kind="RES", pads={"1": PadInfo("1", "I2C2_SDA", 220.0, 20.0, 1, "cli_rotated"), "2": PadInfo("2", "GND", 240.0, 20.0, 1, "cli_rotated")})
+        r_weak = ComponentInfo(primitive_id="rwk", designator="R5", value_raw="100k", kind="RES", pads={"1": PadInfo("1", "I2C3_SDA", 220.0, 60.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 240.0, 60.0, 1, "cli_rotated")})
+
+        # 2. SPI Flash (/WP floating, /HOLD pulled up, /CS driven) + USB 2.0 D+/D- (22Ohm series + ESD) + USB shorted
+        u_flash = ComponentInfo(
+            primitive_id="uf", designator="U5", manufacturer_part="GENERIC_FLASH", kind="IC",
+            pads={
+                "1": PadInfo("1", "FLASH_CS", 400.0, 0.0, 1, "cli_rotated", "CS#"),
+                "3": PadInfo("3", "", 400.0, 20.0, 1, "cli_rotated", "WP#(IO2)"),
+                "7": PadInfo("7", "V33", 400.0, 40.0, 1, "cli_rotated", "HOLD#(IO3)"),
+                "8": PadInfo("8", "V33", 400.0, 60.0, 1, "cli_rotated", "VCC"),
+            },
+        )
+        u_usb_ok = ComponentInfo(
+            primitive_id="uusb", designator="U6", manufacturer_part="GENERIC_USB", kind="IC",
+            pads={
+                "1": PadInfo("1", "USB_DP_IC", 600.0, 0.0, 1, "cli_rotated", "USB_DP"),
+                "2": PadInfo("2", "USB_DM_IC", 600.0, 20.0, 1, "cli_rotated", "USB_DM"),
+            },
+        )
+        r_dp = ComponentInfo(primitive_id="rdp", designator="R10", value_raw="22R", kind="RES", pads={"1": PadInfo("1", "USB_DP_IC", 620.0, 0.0, 1, "cli_rotated"), "2": PadInfo("2", "USB_DP_CON", 640.0, 0.0, 1, "cli_rotated")})
+        r_dm = ComponentInfo(primitive_id="rdm", designator="R11", value_raw="22R", kind="RES", pads={"1": PadInfo("1", "USB_DM_IC", 620.0, 20.0, 1, "cli_rotated"), "2": PadInfo("2", "USB_DM_CON", 640.0, 20.0, 1, "cli_rotated")})
+        d_esd = ComponentInfo(primitive_id="esd1", designator="D1", manufacturer_part="USBLC6-2SC6", kind="OTHER", pads={"1": PadInfo("1", "USB_DP_IC", 650.0, 0.0, 1, "cli_rotated"), "3": PadInfo("3", "USB_DM_IC", 650.0, 20.0, 1, "cli_rotated")})
+        u_usb_short = ComponentInfo(
+            primitive_id="uusb2", designator="U7", manufacturer_part="GENERIC_USB2", kind="IC",
+            pads={
+                "1": PadInfo("1", "USB_SHORT", 700.0, 0.0, 1, "cli_rotated", "UD+"),
+                "2": PadInfo("2", "USB_SHORT", 700.0, 20.0, 1, "cli_rotated", "UD-"),
+            },
+        )
+
+        snap = ProjectSnapshot(
+            "r6_interfaces", "/tmp/r6.json", "json_snapshot",
+            [u_i2c_ok, u_i2c_bad, r_pu1, r_pu2, r_pu_scl, r_pd_bad, r_weak, u_flash, u_usb_ok, r_dp, r_dm, d_esd, u_usb_short],
+        )
+        disc = discover_board(snap)
+        i2c_by_id = {c["task_id"]: c for c in disc["i2c_bus_checks"]}
+        self.assertEqual(i2c_by_id["I2C_I2C1_SDA_PULLUP"]["deterministic_i2c_flag"], "VALID_PULLUP")
+        self.assertEqual(i2c_by_id["I2C_I2C1_SDA_PULLUP"]["parallel_equiv_pullup_ohm"], 5000.0)
+        self.assertEqual(i2c_by_id["I2C_I2C1_SCL_PULLUP"]["parallel_equiv_pullup_ohm"], 4700.0)
+        self.assertEqual(i2c_by_id["I2C_I2C2_SDA_PULLUP"]["deterministic_i2c_flag"], "WRONG_PULLDOWN_TO_GND")
+        self.assertEqual(i2c_by_id["I2C_I2C2_SCL_PULLUP"]["deterministic_i2c_flag"], "MISSING_PULLUP")
+        self.assertEqual(i2c_by_id["I2C_I2C3_SDA_PULLUP"]["deterministic_i2c_flag"], "PULLUP_OUT_OF_TYPICAL_RANGE")
+
+        ctx = inspect_ic_context(snap, ["U1", "U2", "U5", "U6", "U7"])
+        by_ic = {ic["designator"]: {t["task_id"]: t for t in ic["discovered_tasks"]} for ic in ctx["ics"]}
+        self.assertIn("U1_PIN1_VIO_DECOUPLING", by_ic["U1"])
+        self.assertIn("U2_PIN1_DACVREF_DECOUPLING", by_ic["U2"])
+        self.assertEqual(by_ic["U5"]["U5_PIN3_WP#(IO2)_SPI_FLASH_CTRL"]["deterministic_ctrl_flag"], "FLOATING_CTRL_PIN")
+        self.assertEqual(by_ic["U5"]["U5_PIN7_HOLD#(IO3)_SPI_FLASH_CTRL"]["deterministic_ctrl_flag"], "TIED_OR_PULLED_UP")
+        self.assertEqual(by_ic["U5"]["U5_PIN1_CS#_SPI_FLASH_CTRL"]["deterministic_ctrl_flag"], "DRIVEN_NO_EXTERNAL_PULLUP")
+        self.assertEqual(by_ic["U6"]["U6_USB_DIFF_PAIR"]["deterministic_usb_flag"], "USB_DIFF_CONNECTED")
+        self.assertEqual(by_ic["U6"]["U6_USB_DIFF_PAIR"]["series_resistors_dp"][0]["resistance_ohm"], 22.0)
+        self.assertTrue(by_ic["U6"]["U6_USB_DIFF_PAIR"]["esd_protection_detected"])
+        self.assertEqual(by_ic["U7"]["U7_USB_DIFF_PAIR"]["deterministic_usb_flag"], "USB_DP_DM_SHORTED")
+
+        # 3. diff_audit_snapshots ALL 5 complex regression traps
+        def _make_rev(broken: bool) -> ProjectSnapshot:
+            u_reg = ComponentInfo(
+                primitive_id="u1", designator="U1", manufacturer_part="GENERIC_REG", kind="IC",
+                pads={
+                    "1": PadInfo("1", "V5", 0.0, 0.0, 1, "cli_rotated", "VIN"),
+                    "2": PadInfo("2", "GND", 0.0, 40.0, 1, "cli_rotated", "GND"),
+                    "3": PadInfo("3", "" if broken else "V5", 0.0, 80.0, 1, "cli_rotated", "EN"),
+                    "5": PadInfo("5", "V33", 100.0, 0.0, 1, "cli_rotated", "VOUT"),
+                },
+            )
+            # Same-distance cap value shrink on VIN (1uF -> 10pF at 2.0mm)
+            c_in = _cap("C1", "10pF" if broken else "1uF", "V5", "GND", 80.0, 0.0)
+            # Parallel HF cap removed on VOUT while bulk 10uF remains at 3.0mm
+            c_bulk = _cap("C2", "10uF", "V33", "GND", 218.0, 0.0)
+            comps = [u_reg, c_in, c_bulk]
+            if not broken:
+                comps.append(_cap("C3", "100nF", "V33", "GND", 150.0, 0.0))
+            else:
+                comps.append(ComponentInfo(primitive_id="r_new", designator="R99", value_raw="0R", kind="RES", pads={"1": PadInfo("1", "NC1", 900.0, 0.0, 1, "cli_rotated"), "2": PadInfo("2", "NC2", 920.0, 0.0, 1, "cli_rotated")}))
+            # USB-C CC broken on rev B (R_CC1 removed -> FLOATING_CC_PIN)
+            j_c = ComponentInfo(
+                primitive_id="j1", designator="J1", manufacturer_part="TYPE-C", kind="CONN",
+                pads={
+                    "A5": PadInfo("A5", "" if broken else "CC1", 500.0, 0.0, 1, "cli_rotated", "CC1"),
+                    "B5": PadInfo("B5", "CC2", 500.0, 20.0, 1, "cli_rotated", "CC2"),
+                },
+            )
+            r_cc1 = ComponentInfo(primitive_id="rcc1", designator="R20", value_raw="5.1k", kind="RES", pads={"1": PadInfo("1", "CC1", 520.0, 0.0, 1, "cli_rotated"), "2": PadInfo("2", "GND", 540.0, 0.0, 1, "cli_rotated")})
+            r_cc2 = ComponentInfo(primitive_id="rcc2", designator="R21", value_raw="5.1k", kind="RES", pads={"1": PadInfo("1", "CC2", 520.0, 20.0, 1, "cli_rotated"), "2": PadInfo("2", "GND", 540.0, 20.0, 1, "cli_rotated")})
+            comps.extend([j_c, r_cc2] if broken else [j_c, r_cc1, r_cc2])
+            # New keepout intrusion on rev B
+            traces = [TraceSegment("t_bad", "CLK", 1, 320.0, 320.0, 380.0, 380.0, 6.0)] if broken else []
+            kz = [KeepoutZone("KO1", 1, 300.0, 300.0, 400.0, 400.0, "XTAL KO", ["TRACK"])]
+            return ProjectSnapshot("rev_b" if broken else "rev_a", "/tmp/rev.json", "json_snapshot", comps, traces=traces, keepout_zones=kz)
+
+        diff = diff_audit_snapshots(_make_rev(False), _make_rev(True))
+        self.assertFalse(diff["all_baseline_issues_cleared"])
+        reg_pairs = {(r["task_id"], r["after_flag"]) for r in diff["regressed_flags"]}
+        self.assertIn(("U1_PIN1_VIN_DECOUPLING", "CAP_VALUE_REDUCED_10pF"), reg_pairs)
+        self.assertIn(("U1_PIN5_VOUT_DECOUPLING", "PARALLEL_HF_CAP_REMOVED"), reg_pairs)
+        self.assertIn(("U1_PIN3_EN_CTRL", "EN_PULLED_FLOATING"), reg_pairs)
+        self.assertIn(("J1_USB_TYPEC_CC", "FLOATING_CC_PIN"), reg_pairs)
+        self.assertIn(("KEEPOUT_KO1", "INTRUSIONS_1"), reg_pairs)
+        self.assertEqual(diff["component_changes"]["added"], ["R99"])
+        self.assertEqual(diff["component_changes"]["removed"], ["C3", "R20"])
+        self.assertEqual(diff["component_changes"]["value_changed"], [{"designator": "C1", "before_value": "1uF", "after_value": "10pF"}])
+
+        # 4. Synthetic .epro2 vs .eprj3 exact pad-by-pad parity + corrupt .epro2 rejection
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            stream = "\n".join([
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"s1"}|',
+                '{"type":"PIN","ticket":2,"id":"p1"}||{}|',
+                '{"type":"ATTR","ticket":3}||{"parentId":"p1","key":"Pin Number","value":"1"}|',
+                '{"type":"ATTR","ticket":4}||{"parentId":"p1","key":"Pin Name","value":"VCC"}|',
+                '{"type":"DOCHEAD","ticket":5}||{"docType":"FOOTPRINT","uuid":"f1"}|',
+                '{"type":"PAD","ticket":6}||{"num":"1","centerX":10,"centerY":20,"layerId":1}|',
+                '{"type":"DOCHEAD","ticket":7}||{"docType":"PCB","uuid":"pcb1"}|',
+                '{"type":"COMPONENT","ticket":8,"id":"c1"}||{"x":100,"y":200,"layerId":2,"rotation":90}|',
+                '{"type":"ATTR","ticket":9}||{"parentId":"c1","key":"Designator","value":"U1"}|',
+                '{"type":"ATTR","ticket":10}||{"parentId":"c1","key":"Symbol","value":"s1"}|',
+                '{"type":"ATTR","ticket":11}||{"parentId":"c1","key":"Footprint","value":"f1"}|',
+                '{"type":"PAD_NET","ticket":12}||{"componentId":"c1","padNum":"1","netName":"V33"}|',
+            ])
+            eprj_dir = tdp / "board_eprj3"
+            (eprj_dir / "pcb").mkdir(parents=True)
+            eprj_p = eprj_dir / "board.eprj3"
+            eprj_p.write_text("{}", encoding="utf-8")
+            (eprj_dir / "pcb" / "PCB1.epcb2").write_text(stream, encoding="utf-8")
+            epro2_p = tdp / "board.epro2"
+            with zipfile.ZipFile(epro2_p, "w") as zf:
+                zf.writestr("board.epru", stream)
+            s_eprj3 = parse_eprj3_offline(eprj_p)
+            s_epro2 = parse_eprj3_offline(epro2_p)
+            p_a = s_eprj3.components[0].pads["1"]
+            p_b = s_epro2.components[0].pads["1"]
+            self.assertEqual((p_a.x_mil, p_a.y_mil, p_a.net, p_a.symbol_name, p_a.layer), (p_b.x_mil, p_b.y_mil, p_b.net, p_b.symbol_name, p_b.layer))
+            # Corrupt non-zip .epro2 raises clean ValueError
+            bad_ep = tdp / "bad.epro2"
+            bad_ep.write_text("not a zip", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_eprj3_offline(bad_ep)
+
 
 if __name__ == "__main__":
     unittest.main()

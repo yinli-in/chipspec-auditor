@@ -14,9 +14,9 @@ from .value_parser import is_gnd_net, mil_to_mm, parse_capacitance_uf, parse_res
 # Purely generic universal electronics pin-role patterns (ZERO chip-model hardcoding!)
 POWER_PIN_RE = re.compile(
     r"^(?:V?IN(?:[_-][A-Z0-9]+|\d*)|V?OUT(?:[_-][A-Z0-9]+|\d*)|"
-    r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|AVCC|PVCC|VIN|VOUT)[A-Z0-9_-]*|"
+    r"(?:[A-Z0-9_]+_)?(?:VCC|VDD|AVDD|DVDD|PVDD|IOVDD|VDDPST|AVCC|PVCC|VIN|VOUT|VIO)[A-Z0-9_-]*|"
     r"IOVDD[A-Z0-9_-]*|AVCC[A-Z0-9_-]*|PVCC[A-Z0-9_-]*|VM\d*|VBB\d*|VPWR\d*|VCP\d*|"
-    r"VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|"
+    r"VBAT\d*|VBUS\d*|V3|VCL\d*|VREFH?\d*\+?|AREF\d*|DACVREF|ADCVREF|VREF_[A-Z0-9]+|"
     r"\+?3V3|\+?5V|\+?1V8|\+?2V8|\+?3\.3V)$",
     re.I,
 )
@@ -50,6 +50,10 @@ DCDC_SW_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:SW\d*|LX\d*|PHASE\d*))$", re.I)
 DCDC_BOOT_PIN_RE = re.compile(r"^(?:BST\d*|BOOT\d*)$", re.I)
 DIFF_BUS_PIN_RE = re.compile(r"^(?:CAN_?H|CAN_?L|RS485_?[AB])$", re.I)
 RS485_CTRL_PIN_RE = re.compile(r"^(?:RO|DI|DE|RE#?|/RE|nRE)$", re.I)
+SPI_FLASH_WP_HOLD_RE = re.compile(r"^(?:N?WP#?|/WP|N?HOLD#?|/HOLD|SPI_WP|SPI_HD)$", re.I)
+SPI_FLASH_CS_RE = re.compile(r"^(?:N?CS#?|/CS|SPI_CS#?|SS#?)$", re.I)
+I2C_PIN_RE = re.compile(r"^(?:I2C\d*_)?(SDA|SCL)\d*$", re.I)
+I2C_NET_RE = re.compile(r"^(?:[A-Z0-9_]+_)?(?:I2C\d*_)?(SDA|SCL)\d*$", re.I)
 SIGNAL_OUT_PIN_RE = re.compile(r"(?:^\d*OUT\d*$|OUT\d*$|_OUT$)", re.I)
 ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
 CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XC?IN|XC?OUT|CLK)", re.I)
@@ -101,6 +105,7 @@ def _is_power_rail_net(net: str) -> bool:
     return bool(
         re.match(
             r"^(?:\+?V?\d+(?:\.\d+)?V[A-Z0-9_]*|\+?\d+V\d+[A-Z0-9_]*|P\d+(?:\.\d+)?V[A-Z0-9_]*|"
+            r"V(?:12|15|18|24|25|28|30|33|36|48|50|5)(?:_[A-Z0-9]+)?$|"
             r"VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF|VSYS|SYS(?:_PWR|_V\w*)?|AVDD|DVDD|PVDD|"
             r"[A-Z0-9]+_(?:\+?\d+(?:\.\d+)?V\w*|\+?\d+V\d+\w*|VCC\w*|VDD\w*|AVDD\w*|DVDD\w*|PVDD\w*|VBUS\w*|VIN\w*|VOUT\w*|VBAT\w*))",
             n,
@@ -461,6 +466,128 @@ def discover_usb_typec_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]
     return checks
 
 
+def _find_pullup_resistors_to_power(snapshot: ProjectSnapshot, net_name: str) -> list[dict[str, Any]]:
+    """Find 2-pin resistors pulling net_name up to any recognized power rail."""
+    if not net_name:
+        return []
+    found: list[dict[str, Any]] = []
+    for c in snapshot.components:
+        if not c.is_resistor or len(c.pads) != 2:
+            continue
+        p_vals = list(c.pads.values())
+        n0, n1 = p_vals[0].net, p_vals[1].net
+        rail = None
+        if n0 == net_name and _is_power_rail_net(n1):
+            rail = n1
+        elif n1 == net_name and _is_power_rail_net(n0):
+            rail = n0
+        if rail:
+            found.append({
+                "designator": c.designator,
+                "value": c.value_raw,
+                "resistance_ohm": parse_resistance_ohm(c.value_raw),
+                "pullup_rail": rail,
+            })
+    return found
+
+
+def discover_i2c_bus_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
+    """
+    Zero-hardcoding board-level I2C SDA/SCL pull-up verification:
+    - Discovers I2C nets from paired SDA/SCL IC pins (excluding DMIC/SPI) and SDA/SCL-named nets shared by >=2 components.
+    - Computes exact parallel equivalent pull-up resistance R_eq = 1 / sum(1 / Ri) when multiple pull-ups exist.
+    - Flags WRONG_PULLDOWN_TO_GND, MISSING_PULLUP, PULLUP_OUT_OF_TYPICAL_RANGE (tool baseline 1k-20kOhm), or VALID_PULLUP.
+    """
+    i2c_nets: dict[str, dict[str, Any]] = {}
+
+    # 1. Discover via IC pins that have BOTH an SDA-like and SCL/SCK-like pin (avoids DMIC_SCL false matches)
+    for c in snapshot.components:
+        if c.kind != "IC":
+            continue
+        sda_pins: list[tuple[str, str, str]] = []
+        scl_pins: list[tuple[str, str, str]] = []
+        for pnum, pad in c.pads.items():
+            raw = _clean_pin_name(pad.symbol_name or "")
+            net = pad.net.strip()
+            if not net or is_gnd_net(net) or _is_power_rail_net(net):
+                continue
+            if "DMIC" in raw.upper():
+                continue
+            tokens = [t.strip() for t in re.split(r"[/,\s()\-]+", raw) if t.strip()]
+            if any(I2C_PIN_RE.match(t) and "SDA" in t.upper() for t in tokens):
+                sda_pins.append((pnum, raw, net))
+            elif any((I2C_PIN_RE.match(t) and "SCL" in t.upper()) or t.upper() == "SCK" for t in tokens):
+                scl_pins.append((pnum, raw, net))
+        if sda_pins and scl_pins:
+            for pnum, raw, net in sda_pins:
+                i2c_nets.setdefault(net, {"line": "SDA", "ics": set()})["ics"].add(f"{c.designator}.{pnum}({raw})")
+            for pnum, raw, net in scl_pins:
+                if "SPI" in net.upper():
+                    continue
+                i2c_nets.setdefault(net, {"line": "SCL", "ics": set()})["ics"].add(f"{c.designator}.{pnum}({raw})")
+
+    # 2. Also include nets explicitly named *SDA / *SCL (excluding LCD_SDA / SPI / DMIC) connected to >=2 components
+    net_peers: dict[str, list[ComponentInfo]] = {}
+    for c in snapshot.components:
+        for pad in c.pads.values():
+            if pad.net:
+                net_peers.setdefault(pad.net, []).append(c)
+    for net, peers in net_peers.items():
+        if net in i2c_nets:
+            continue
+        nu = net.upper()
+        if any(ex in nu for ex in ("LCD_", "SPI", "QSPI", "DMIC")):
+            continue
+        m = I2C_NET_RE.match(net)
+        if m and len({p.designator for p in peers}) >= 2:
+            line = m.group(1).upper()
+            ic_refs = {p.designator for p in peers if p.kind == "IC"}
+            if ic_refs:
+                i2c_nets[net] = {"line": line, "ics": ic_refs}
+
+    checks: list[dict[str, Any]] = []
+    for net in sorted(i2c_nets.keys()):
+        meta = i2c_nets[net]
+        # Include ALL IC pins attached to this discovered I2C net (including MCU GPIO pins like PB6/PB7)
+        for peer in net_peers.get(net, []):
+            if peer.kind == "IC":
+                for pnum, pad in peer.pads.items():
+                    if pad.net == net:
+                        meta["ics"].add(f"{peer.designator}.{pnum}({pad.symbol_name or pnum})")
+        pullups = _find_pullup_resistors_to_power(snapshot, net)
+        pulldowns = _find_resistors_between_nets(snapshot, net, to_gnd=True)
+        valid_ohms = [r["resistance_ohm"] for r in pullups if r["resistance_ohm"] is not None and r["resistance_ohm"] > 0]
+        r_eq = round(1.0 / sum(1.0 / r for r in valid_ohms), 1) if valid_ohms else None
+
+        if pulldowns:
+            flag = "WRONG_PULLDOWN_TO_GND"
+            note = "I2C open-drain bus line has a pull-down resistor to GND instead of pull-up to power rail."
+        elif not pullups:
+            flag = "MISSING_PULLUP"
+            note = "No pull-up resistor to a power rail found on this I2C net (verify if pull-up sits off-board or inside a module)."
+        elif r_eq is not None and (r_eq < 1000.0 or r_eq > 20000.0):
+            flag = "PULLUP_OUT_OF_TYPICAL_RANGE"
+            note = f"Engineering I2C baseline (NOT a datasheet number): parallel equivalent pull-up R_eq={r_eq}Ohm is outside typical 1k-20kOhm."
+        else:
+            flag = "VALID_PULLUP"
+            note = f"Valid I2C pull-up detected (R_eq={r_eq}Ohm)." if r_eq is not None else "Pull-up resistor(s) detected."
+
+        safe_net = re.sub(r"[^A-Za-z0-9_]+", "_", net).strip("_") or "NET"
+        checks.append({
+            "task_id": f"I2C_{safe_net}_PULLUP",
+            "category": "i2c_bus_pullup",
+            "net": net,
+            "line_role": meta["line"],
+            "connected_ics": sorted(meta["ics"]),
+            "pullup_resistors": pullups,
+            "parallel_equiv_pullup_ohm": r_eq,
+            "pulldown_to_gnd_resistors": pulldowns,
+            "deterministic_i2c_flag": flag,
+            "baseline_note": note,
+        })
+    return checks
+
+
 def evaluate_power_cap_baseline(caps: list[dict[str, Any]], b: EngineeringBaselines) -> dict[str, Any]:
     """
     Parallel-cap-safe deterministic engineering layout baseline (explicitly separated from datasheet text!).
@@ -615,6 +742,71 @@ def discover_ic_tasks(
                     "load_caps_out": caps_out,
                     "parallel_feedback_resistors": fb_res,
                 })
+
+    # USB 2.0 D+/D- differential data pair (USB_DP/USB_DM, UD+/UD-, D+/D-, DP/DM)
+    usb_pair_map: dict[str, tuple[str, Any]] = {}
+    for pnum, pad in ic.pads.items():
+        su = _strip_pin_parens(pad.symbol_name or "").upper()
+        for tok in [t.strip() for t in re.split(r"[/,\s()]+", su) if t.strip()]:
+            if tok in ("USB_DP", "USB_D+", "UD+", "D+", "USBD+", "USB_P", "DP"):
+                usb_pair_map.setdefault("DP", (pnum, pad))
+            elif tok in ("USB_DM", "USB_D-", "UD-", "D-", "USBD-", "USB_N", "DM"):
+                usb_pair_map.setdefault("DM", (pnum, pad))
+    if "DP" in usb_pair_map and "DM" in usb_pair_map:
+        p_dp, pad_dp = usb_pair_map["DP"]
+        p_dm, pad_dm = usb_pair_map["DM"]
+        n_dp, n_dm = pad_dp.net.strip(), pad_dm.net.strip()
+        if n_dp or n_dm:
+            def _usb_series_res(net_u: str) -> list[dict[str, Any]]:
+                out_r = []
+                if not net_u:
+                    return out_r
+                for c in snapshot.components:
+                    if not c.is_resistor or len(c.pads) != 2:
+                        continue
+                    nets = [p.net for p in c.pads.values()]
+                    if net_u in nets:
+                        other = nets[1] if nets[0] == net_u else nets[0]
+                        if not is_gnd_net(other) and not _is_power_rail_net(other):
+                            out_r.append({"designator": c.designator, "value": c.value_raw, "resistance_ohm": parse_resistance_ohm(c.value_raw), "other_net": other})
+                return out_r
+
+            def _usb_esd_parts(nets_u: set[str]) -> list[str]:
+                esds = []
+                for c in snapshot.components:
+                    if c.designator == ic.designator:
+                        continue
+                    cnets = {p.net for p in c.pads.values() if p.net}
+                    if cnets & nets_u:
+                        meta = f"{c.designator} {c.manufacturer_part or ''} {c.value_raw or ''}".lower()
+                        if any(k in meta for k in ("esd", "tvs", "usblc", "srv05", "pesd", "prtr", "tpd")):
+                            esds.append(f"{c.designator}({c.manufacturer_part or c.value_raw or ''})")
+                return sorted(set(esds))
+
+            if n_dp and n_dm and n_dp == n_dm:
+                uflag = "USB_DP_DM_SHORTED"
+            elif bool(n_dp) != bool(n_dm):
+                uflag = "USB_DIFF_PARTIAL_FLOAT"
+            else:
+                uflag = "USB_DIFF_CONNECTED"
+            tasks.append({
+                "task_id": f"{ic.designator}_USB_DIFF_PAIR",
+                "category": "usb_diff_pair",
+                "dp_pin": f"Pin {p_dp}({pad_dp.symbol_name})={n_dp}",
+                "dm_pin": f"Pin {p_dm}({pad_dm.symbol_name})={n_dm}",
+                "series_resistors_dp": _usb_series_res(n_dp),
+                "series_resistors_dm": _usb_series_res(n_dm),
+                "esd_protection_detected": _usb_esd_parts({n for n in (n_dp, n_dm) if n}),
+                "deterministic_usb_flag": uflag,
+                "dp_2hop": get_net_2hop_subgraph(snapshot, n_dp, exclude_designator=ic.designator) if n_dp else {},
+                "dm_2hop": get_net_2hop_subgraph(snapshot, n_dm, exclude_designator=ic.designator) if n_dm else {},
+            })
+
+    # Detect generically whether this IC is an SPI / QSPI Flash memory (has CS# + WP#/HOLD#/IO2/IO3)
+    is_spi_flash_ic = any(_matches_pin_tokens(s, SPI_FLASH_CS_RE, any_token=True) for s in ic_sym_names) and (
+        any(_matches_pin_tokens(s, SPI_FLASH_WP_HOLD_RE, any_token=True) for s in ic_sym_names)
+        or ({"IO2", "IO3"} <= ic_sym_stripped)
+    )
 
     for pnum, pad in ic.pads.items():
         sname = _clean_pin_name(pad.symbol_name or "")
@@ -780,6 +972,39 @@ def discover_ic_tasks(
             tasks.append(entry)
             continue
 
+        # SPI Flash /WP, /HOLD (or IO2/IO3 on SPI Flash), and /CS control pins (floating / pull-up check)
+        is_wp_hold = _matches_pin_tokens(sname, SPI_FLASH_WP_HOLD_RE, any_token=True) or (
+            is_spi_flash_ic and s_base.upper() in ("IO2", "IO3")
+        )
+        is_flash_cs = is_spi_flash_ic and _matches_pin_tokens(sname, SPI_FLASH_CS_RE, any_token=True)
+        if is_wp_hold or is_flash_cs:
+            pullups = _find_pullup_resistors_to_power(snapshot, net) if net else []
+            pulldowns = _find_resistors_between_nets(snapshot, net, to_gnd=True, extra_gnd_nets=ic_gnd_nets) if net else []
+            tied_rail = bool(net and (_is_power_rail_net(net) or is_gnd_net(net) or net in ic_gnd_nets))
+            sub = (
+                {"net": net, "rail_summary": f"Tied directly to rail '{net}'"}
+                if tied_rail
+                else (get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}})
+            )
+            if not net:
+                ctrl_flag = "FLOATING_CTRL_PIN"
+            elif tied_rail or pullups:
+                ctrl_flag = "TIED_OR_PULLED_UP"
+            else:
+                ctrl_flag = "DRIVEN_NO_EXTERNAL_PULLUP"
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_SPI_FLASH_CTRL",
+                "category": "spi_flash_ctrl",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "pullup_resistors": pullups,
+                "pulldown_resistors": pulldowns,
+                "net_2hop": sub,
+                "deterministic_ctrl_flag": ctrl_flag,
+            })
+            continue
+
         if SIGNAL_OUT_PIN_RE.search(sname) and not _is_power_rail_net(net) and not CLOCK_PIN_RE.search(sname):
             if net:
                 tasks.append({
@@ -845,6 +1070,7 @@ def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | 
         },
         "ics": ics_overview,
         "usb_typec_checks": discover_usb_typec_checks(snapshot),
+        "i2c_bus_checks": discover_i2c_bus_checks(snapshot),
         "keepout_audits": compact_keepouts,
         "warnings": list(snapshot.warnings),
     }
@@ -925,13 +1151,14 @@ def diff_audit_snapshots(
     en_pin_changes: list[dict[str, Any]] = []
     topology_changes: list[dict[str, Any]] = []
 
-    bad_flags = {"EXCEEDS_BASELINE", "MISSING_CAP"}
+    bad_flags = {"EXCEEDS_BASELINE", "MISSING_CAP", "FLOATING_POWER_PIN", "FLOATING_INTERNAL_CAP_PIN"}
+    cap_value_regressions: list[dict[str, Any]] = []
 
     for tid in all_tids:
         bt = b_tasks.get(tid)
         at = a_tasks.get(tid)
 
-        # 1. Millimeter-level distance & layout baseline comparison
+        # 1. Millimeter-level distance, layout baseline, cap value shrink & parallel HF cap removal comparison
         b_bl = (bt or {}).get("layout_baseline") or {}
         a_bl = (at or {}).get("layout_baseline") or {}
         b_flag = b_bl.get("deterministic_layout_flag")
@@ -941,6 +1168,8 @@ def diff_audit_snapshots(
         a_caps = (at or {}).get("caps_to_gnd") or []
         b_mm = b_caps[0]["distance_mm"] if b_caps and b_caps[0].get("distance_mm") is not None else None
         a_mm = a_caps[0]["distance_mm"] if a_caps and a_caps[0].get("distance_mm") is not None else None
+        b_uf = b_caps[0].get("cap_uf") if b_caps else None
+        a_uf = a_caps[0].get("cap_uf") if a_caps else None
 
         if b_flag is not None or a_flag is not None or b_mm != a_mm:
             delta_mm = round(a_mm - b_mm, 2) if (b_mm is not None and a_mm is not None) else None
@@ -961,12 +1190,49 @@ def diff_audit_snapshots(
             elif a_flag in bad_flags:
                 remaining_flags.append(row)
 
-        # 2. Floating EN pin with downstream power load changes
+        # Catch same-distance capacitance shrink (e.g. 1uF -> 10pF) or removal of close parallel HF cap (<=100nF)
+        if bt and at and b_caps and a_caps:
+            b_had_close_hf = any(
+                c.get("cap_uf") is not None and c["cap_uf"] <= b.hf_cap_max_uf
+                and (c.get("distance_mm") is None or c["distance_mm"] <= b.local_decoupling_max_mm)
+                for c in b_caps
+            )
+            a_has_close_hf = any(
+                c.get("cap_uf") is not None and c["cap_uf"] <= b.hf_cap_max_uf
+                and (c.get("distance_mm") is None or c["distance_mm"] <= b.local_decoupling_max_mm)
+                for c in a_caps
+            )
+            if b_had_close_hf and not a_has_close_hf:
+                reg = {
+                    "task_id": tid,
+                    "before_flag": "PARALLEL_HF_CAP_PRESENT",
+                    "after_flag": "PARALLEL_HF_CAP_REMOVED",
+                    "before_caps": [(c["designator"], c.get("value"), c.get("distance_mm")) for c in b_caps[:3]],
+                    "after_caps": [(c["designator"], c.get("value"), c.get("distance_mm")) for c in a_caps[:3]],
+                }
+                cap_value_regressions.append(reg)
+                regressed_flags.append(reg)
+            elif b_uf is not None and a_uf is not None and b_uf > 0 and a_uf < b_uf * 0.5 and a_uf < 0.05:
+                reg = {
+                    "task_id": tid,
+                    "before_flag": f"CAP_{b_caps[0].get('value')}",
+                    "after_flag": f"CAP_VALUE_REDUCED_{a_caps[0].get('value')}",
+                    "before_cap_uf": b_uf,
+                    "after_cap_uf": a_uf,
+                    "before_nearest_mm": b_mm,
+                    "after_nearest_mm": a_mm,
+                }
+                cap_value_regressions.append(reg)
+                regressed_flags.append(reg)
+
+        # 2. Floating EN / control pin changes (both regulator downstream-load AND plain EN pulled floating!)
         if (bt and bt.get("category") == "control_reset_boot") or (at and at.get("category") == "control_reset_boot"):
             b_net = (bt or {}).get("net", "")
             a_net = (at or {}).get("net", "")
             b_warn = bool((bt or {}).get("downstream_power_loads"))
             a_warn = bool((at or {}).get("downstream_power_loads"))
+            sym_u = str((at or bt or {}).get("symbol") or "")
+            is_en = _matches_pin_tokens(sym_u, ENABLE_ONLY_RE, any_token=True)
             if b_net != a_net or b_warn != a_warn:
                 change = {
                     "task_id": tid,
@@ -980,8 +1246,35 @@ def diff_audit_snapshots(
                     resolved_flags.append({"task_id": tid, "before_flag": "FLOATING_EN_STARVES_LOADS", "after_flag": f"TIED_TO_{a_net}"})
                 elif not b_warn and a_warn:
                     regressed_flags.append({"task_id": tid, "before_flag": f"TIED_TO_{b_net}", "after_flag": "FLOATING_EN_STARVES_LOADS"})
+                elif is_en and b_net and not a_net:
+                    regressed_flags.append({"task_id": tid, "before_flag": f"TIED_TO_{b_net}", "after_flag": "EN_PULLED_FLOATING"})
+                elif is_en and not b_net and a_net:
+                    resolved_flags.append({"task_id": tid, "before_flag": "EN_PULLED_FLOATING", "after_flag": f"TIED_TO_{a_net}"})
             elif a_warn:
                 remaining_flags.append({"task_id": tid, "before_flag": "FLOATING_EN_STARVES_LOADS", "after_flag": "FLOATING_EN_STARVES_LOADS"})
+
+        # 2b. SPI Flash /WP /HOLD /CS control pin regressions (e.g. pulled floating)
+        if (bt and bt.get("category") == "spi_flash_ctrl") or (at and at.get("category") == "spi_flash_ctrl"):
+            bf = (bt or {}).get("deterministic_ctrl_flag")
+            af = (at or {}).get("deterministic_ctrl_flag")
+            if bf == "FLOATING_CTRL_PIN" and af and af != "FLOATING_CTRL_PIN":
+                resolved_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+            elif bf != "FLOATING_CTRL_PIN" and af == "FLOATING_CTRL_PIN":
+                regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
+            elif af == "FLOATING_CTRL_PIN":
+                remaining_flags.append({"task_id": tid, "before_flag": bf or "FLOATING_CTRL_PIN", "after_flag": af})
+
+        # 2c. USB D+/D- differential pair regressions
+        if (bt and bt.get("category") == "usb_diff_pair") or (at and at.get("category") == "usb_diff_pair"):
+            bf = (bt or {}).get("deterministic_usb_flag")
+            af = (at or {}).get("deterministic_usb_flag")
+            usb_bad = {"USB_DP_DM_SHORTED", "USB_DIFF_PARTIAL_FLOAT"}
+            if bf in usb_bad and af == "USB_DIFF_CONNECTED":
+                resolved_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+            elif bf not in usb_bad and af in usb_bad:
+                regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
+            elif af in usb_bad:
+                remaining_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
 
         # 3. Signal output 1-hop / 2-hop topology changes (e.g., adding a pull-up resistor)
         if (bt and bt.get("category") == "signal_output_topology") or (at and at.get("category") == "signal_output_topology"):
@@ -996,23 +1289,53 @@ def diff_audit_snapshots(
                     "removed": sorted(set(b_h1) - set(a_h1)),
                 })
 
-    # 4. Physical keepout zone intrusion deltas
+    # 3b. Board-level USB-C CC & I2C pull-up regression diffs
+    b_usbc = {u["task_id"]: u for u in discover_usb_typec_checks(before_snapshot)}
+    a_usbc = {u["task_id"]: u for u in discover_usb_typec_checks(after_snapshot)}
+    usbc_bad = {"CC1_CC2_SHORTED_TOGETHER", "FLOATING_CC_PIN", "NON_5K1_OR_ACTIVE_PD_CC"}
+    interface_changes: list[dict[str, Any]] = []
+    for tid in sorted(set(b_usbc) | set(a_usbc)):
+        bf = (b_usbc.get(tid) or {}).get("deterministic_cc_flag")
+        af = (a_usbc.get(tid) or {}).get("deterministic_cc_flag")
+        if bf != af:
+            interface_changes.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        if bf in usbc_bad and af == "VALID_DUAL_5K1_SINK":
+            resolved_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        elif bf not in usbc_bad and af in usbc_bad:
+            regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
+        elif af in usbc_bad:
+            remaining_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+
+    b_i2c = {u["task_id"]: u for u in discover_i2c_bus_checks(before_snapshot)}
+    a_i2c = {u["task_id"]: u for u in discover_i2c_bus_checks(after_snapshot)}
+    i2c_bad = {"WRONG_PULLDOWN_TO_GND", "MISSING_PULLUP", "PULLUP_OUT_OF_TYPICAL_RANGE"}
+    for tid in sorted(set(b_i2c) | set(a_i2c)):
+        bf = (b_i2c.get(tid) or {}).get("deterministic_i2c_flag")
+        af = (a_i2c.get(tid) or {}).get("deterministic_i2c_flag")
+        if bf != af:
+            interface_changes.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        if bf in i2c_bad and af == "VALID_PULLUP":
+            resolved_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        elif bf not in i2c_bad and af in i2c_bad:
+            regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
+        elif af in i2c_bad:
+            remaining_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+
+    # 4. Physical keepout zone intrusion deltas (ignore outer board pour boundary stubs)
     b_kz = {z["zone_id"]: z for z in inspect_all_keepout_zones(before_snapshot)}
     a_kz = {z["zone_id"]: z for z in inspect_all_keepout_zones(after_snapshot)}
     keepout_deltas: list[dict[str, Any]] = []
     remaining_keepout_intrusions = 0
 
+    def _hard_keepout_count(z: dict[str, Any] | None) -> int:
+        if not z:
+            return 0
+        hard_pours = [p for p in z.get("intruding_pours", []) if not p.get("is_outer_pour_boundary_only")]
+        return len(z.get("intruding_lines", [])) + len(z.get("intruding_vias", [])) + len(hard_pours)
+
     for zid in sorted(set(b_kz.keys()) | set(a_kz.keys())):
-        bz = b_kz.get(zid)
-        az = a_kz.get(zid)
-        b_cnt = (
-            len(bz["intruding_lines"]) + len(bz["intruding_vias"]) + len(bz["intruding_pours"])
-            if bz else 0
-        )
-        a_cnt = (
-            len(az["intruding_lines"]) + len(az["intruding_vias"]) + len(az["intruding_pours"])
-            if az else 0
-        )
+        b_cnt = _hard_keepout_count(b_kz.get(zid))
+        a_cnt = _hard_keepout_count(a_kz.get(zid))
         remaining_keepout_intrusions += a_cnt
         entry = {
             "zone_id": zid,
@@ -1029,17 +1352,35 @@ def diff_audit_snapshots(
         elif a_cnt > 0:
             remaining_flags.append({"task_id": f"KEEPOUT_{zid}", "before_flag": f"INTRUSIONS_{b_cnt}", "after_flag": f"INTRUSIONS_{a_cnt}"})
 
+    # 5. Component inventory changes (added / removed / renamed / value changed)
+    b_comps = {c.designator: c for c in before_snapshot.components}
+    a_comps = {c.designator: c for c in after_snapshot.components}
+    added_comps = sorted(set(a_comps) - set(b_comps))
+    removed_comps = sorted(set(b_comps) - set(a_comps))
+    value_changed = [
+        {"designator": des, "before_value": b_comps[des].value_raw, "after_value": a_comps[des].value_raw}
+        for des in sorted(set(b_comps) & set(a_comps))
+        if (b_comps[des].value_raw or "") != (a_comps[des].value_raw or "")
+    ]
+
     return {
         "before_board": before_snapshot.project_name,
         "after_board": after_snapshot.project_name,
         "resolved_count": len(resolved_flags),
         "regressed_count": len(regressed_flags),
         "remaining_issue_count": len(remaining_flags),
-        "all_baseline_issues_cleared": len(remaining_flags) == 0 and len(resolved_flags) > 0,
+        "all_baseline_issues_cleared": len(remaining_flags) == 0 and len(regressed_flags) == 0 and len(resolved_flags) > 0,
         "distance_deltas_mm": distance_deltas_mm,
+        "cap_value_regressions": cap_value_regressions,
         "en_pin_changes": en_pin_changes,
         "topology_changes": topology_changes,
+        "interface_changes": interface_changes,
         "keepout_deltas": keepout_deltas,
+        "component_changes": {
+            "added": added_comps,
+            "removed": removed_comps,
+            "value_changed": value_changed,
+        },
         "resolved_flags": resolved_flags,
         "regressed_flags": regressed_flags,
         "remaining_flags": remaining_flags,

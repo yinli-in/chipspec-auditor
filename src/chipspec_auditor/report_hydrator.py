@@ -21,11 +21,15 @@ REQUIRED_THREE_COLUMNS: tuple[str, str, str] = (
 )
 
 _FALSE_BASELINE_ATTRIBUTION_RE = re.compile(
-    r"(?:datasheet|手册|原厂(?:要求|规定|建议|规范)).{0,28}(?:5\.?0?\s*mm|5\s*毫米|10\.?0?\s*mm|10\s*毫米)",
+    r"(?:datasheet|手册|原厂(?:要求|规定|建议|规范)).{0,28}"
+    r"(?:5\.?0?\s*mm|5\s*毫米|10\.?0?\s*mm|10\s*毫米|1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?)",
     re.IGNORECASE,
 )
 
-_BASELINE_NUM_RE = re.compile(r"\b(?:5(?:\.0+)?|10(?:\.0+)?)\s*(?:mm|毫米)\b", re.IGNORECASE)
+_BASELINE_NUM_RE = re.compile(
+    r"\b(?:(?:5(?:\.0+)?|10(?:\.0+)?)\s*(?:mm|毫米)|1k\s*[-–~]\s*20k\s*(?:ohm|Ω)?)\b",
+    re.IGNORECASE,
+)
 
 _EXPLICIT_SEPARATION_MARKERS = (
     "not datasheet",

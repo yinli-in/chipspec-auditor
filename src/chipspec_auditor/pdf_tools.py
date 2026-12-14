@@ -5,8 +5,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-# Private Use Area (PUA) characters like \uF020 emitted by PDF icon/symbol fonts (caught in Codex blind audit)
-_PUA_RE = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\uFEFF]+")
+# Private Use Area (PUA) + invisible format/control chars (e.g. \uF020, \x00/\x01 from PDF symbol fonts)
+_PUA_RE = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\uFEFF\x00-\x08\x0b\x0c\x0e-\x1f]+")
 
 AUTO_KEYWORDS = [
     "pin", "pinout", "layout", "guideline", "decoupling", "bypass", "capacitor",

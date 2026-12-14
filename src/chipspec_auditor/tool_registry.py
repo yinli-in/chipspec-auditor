@@ -43,14 +43,15 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "discover_board",
         "description": (
-            "Zero-hardcoding whole-board discovery for an .eprj3 project or .json board snapshot. "
-            "Returns every IC with auto-discovered audit task IDs (power decoupling, reset/enable/boot, "
-            "signal outputs, floating unused analog pins), keepout zone audits, and engineering layout baselines."
+            "Zero-hardcoding whole-board discovery for an .eprj3 folder, .epro2 archive, or .json board snapshot. "
+            "Returns every IC with auto-discovered audit task IDs (power decoupling, internal regulator caps, "
+            "reset/enable/boot, SPI Flash /WP /HOLD /CS, USB D+/D-, CAN/RS485 multi-hop termination, crystal pairs), "
+            "board-level USB-C CC1/CC2 and I2C pull-up checks, keepout zone audits, and engineering layout baselines."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project": {"type": "string", "description": "Path to .eprj3 file/folder or .json board snapshot."},
+                "project": {"type": "string", "description": "Path to .eprj3 file/folder, .epro2 archive, or .json board snapshot."},
                 "use_live_cli": {"type": "boolean", "default": False, "description": "Merge live lceda-pro CLI rotated pad coords if available."},
                 "local_decoupling_max_mm": {"type": "number", "default": 5.0, "description": "Tool engineering baseline for local decoupling cap distance (mm)."},
                 "bulk_cap_max_mm": {"type": "number", "default": 10.0, "description": "Tool engineering baseline for bulk cap distance when paired with HF cap (mm)."},
@@ -102,6 +103,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "layers": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
                 "zone_id": {"type": "string", "default": "custom_region"},
                 "description": {"type": "string", "default": ""},
+                "prohibit_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional keepout prohibit types (e.g. ['TRACK', 'COPPER', 'VIA']).",
+                },
             },
             "required": ["project", "x1_mil", "y1_mil", "x2_mil", "y2_mil", "layers"],
         },
@@ -132,7 +138,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "pdf_dir": {"type": "string"},
                 "pdf_id": {"type": "string"},
                 "query": {"type": "string", "description": "Case-insensitive regex query."},
-                "max_hits": {"type": "integer", "default": 5},
+                "max_hits": {"type": "integer", "default": 10},
             },
             "required": ["pdf_dir", "pdf_id", "query"],
         },
@@ -223,6 +229,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "before_report": {"type": "object", "description": "Inline pre-fix report JSON object."},
                 "after_report": {"type": "object", "description": "Inline post-fix report JSON object."},
             },
+            "required": [],
         },
     },
 ]
@@ -252,6 +259,7 @@ def _handle_inspect_region_keepout(args: dict[str, Any]) -> dict[str, Any]:
         [int(x) for x in args["layers"]],
         zone_id=str(args.get("zone_id") or "custom_region"),
         description=str(args.get("description") or ""),
+        prohibit_types=list(args["prohibit_types"]) if args.get("prohibit_types") else None,
     )
 
 
