@@ -130,6 +130,20 @@
       "mcp_utf8_over_184kb_chunked_sticky": "PASS (Content-Length & NDJSON, 137-byte chunks, 0 truncation)",
       "eval_runner_real_local_http_6_modes": "PASS (happy + 429 retry + bad tool JSON recovery + 500/timeout/non-JSON structured errors, 0 uncaught crashes)",
       "notes": "OpenAI Codex third-party proxy (hubcodex.fun) returned upstream HTTP 502/503 during Round 4, so independent Gemini Pro was used for cross-tier verification; exposed & fixed circular PROHIBIT keepout geometry (eliminating both zero-area collapse and 45-deg AABB corner false positives), USB-C CC1/CC2 5.1kOhm, CAN/RS485/motor/CE/isolated-GND discovery, 0-pad QR exclusion, MCP _read_exact UTF-8 framing, and eval_runner HTTP retries."
+    },
+    {
+      "board": "dreamnotenough/wish2board (B42 CAN + ADC + IO + USB-C 55 parts, 524 traces; plus P TB6612 motor driver)",
+      "date": "2026-12-14",
+      "triple_vendor_e2e_blind_audit": {
+        "gemini_flash": {"cli_calls": 14, "verified_quotes": "15/15", "failed_quotes": 0, "status_counts": {"PASS": 15, "NOT_IN_DATASHEET": 1, "FAIL": 0}},
+        "deepseek_v4_flash_via_codex": {"cli_calls": 14, "verified_quotes": "15/15", "failed_quotes": 0, "status_counts": {"PASS": 15, "NOT_IN_DATASHEET": 1, "FAIL": 0}},
+        "claude_opus_5_5": {"cli_calls": 12, "verified_quotes": "14/14", "failed_quotes": 0, "status_counts": {"PASS": 15, "NOT_IN_DATASHEET": 1, "FAIL": 0}}
+      },
+      "flash_vs_claude_exact_status_agreement": "16/16 (100.0%)",
+      "three_vendor_false_positive_fails": 0,
+      "three_vendor_verbatim_backfill": "44/44 (100%, 0 failed, 0 honesty errors)",
+      "clean_venv_wheel_install_no_pythonpath": "PASS (8/8 console script commands + 41/41 unit tests after bundling data/chipspecs into wheel)",
+      "notes": "Round 5 exposed and fixed: non-editable wheel missing bundled chipspecs/schemas, native .epro2 offline stream + multi-PCB ranking, two-pass ATTR-before-PIN symbol resolution, multi-hop 120Ohm bus termination penetrating 4-pin common-mode chokes & series protection, industrial pin roles (VCAP/TOCAP/EXRES/ON-OFF/FEEDBACK/VOUT(TAB)/XTAL_OSC/floating power), prefixed rail ties (GL_5V/GL_GND), bare VREF advisory flag, and CLI search-pdf --max-hits default sync (5 -> 10)."
     }
   ]
 }

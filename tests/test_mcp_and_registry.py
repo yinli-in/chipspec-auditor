@@ -458,6 +458,21 @@ class TestMcpAndUnifiedRegistry(unittest.TestCase):
             nd_resps = [json.loads(l.decode("utf-8")) for l in p_nd.stdout.splitlines() if l.strip()]
             self.assertEqual(len(nd_resps), 3)
 
+    def test_round5_bundled_default_spec_dir_works_without_repo_root(self) -> None:
+        """Verify non-editable wheel installs bundle built-in chipspecs and resolve them without repo-root chipspecs/."""
+        from chipspec_auditor.schema_validator import load_chipspecs
+
+        bundled = Path(cli.__file__).resolve().parent / "data" / "chipspecs"
+        self.assertTrue(bundled.is_dir(), f"Missing bundled specs dir: {bundled}")
+        specs, errors = load_chipspecs(bundled)
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(len(specs), 2)
+
+        # Simulate wheel location where parents[2]/chipspecs does not exist
+        with patch.object(Path, "is_dir", side_effect=[False, True]):
+            resolved = cli._default_spec_dir()
+        self.assertEqual(resolved, bundled)
+
 
 if __name__ == "__main__":
     unittest.main()

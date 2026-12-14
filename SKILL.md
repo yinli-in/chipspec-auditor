@@ -100,7 +100,7 @@ description: >-
       "command": "python",
       "args": ["-m", "chipspec_auditor", "mcp-serve"],
       "env": {
-        "PYTHONPATH": "C:/Users/YS/chipspec-auditor/src"
+        "PYTHONPATH": "/path/to/chipspec-auditor/src"
       }
     }
   }
@@ -112,7 +112,7 @@ description: >-
 [mcp_servers.chipspec-auditor]
 command = "python"
 args = ["-m", "chipspec_auditor", "mcp-serve"]
-env = { PYTHONPATH = "C:/Users/YS/chipspec-auditor/src" }
+env = { PYTHONPATH = "/path/to/chipspec-auditor/src" }
 ```
 
 ### 3. Claude Code（命令行一键注册）

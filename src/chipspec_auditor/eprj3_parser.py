@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .models import (
     ComponentInfo,
@@ -35,34 +36,54 @@ def _safe_int(val: Any, default: int = 1) -> tuple[int, bool]:
         return default, False
 
 
-def _parse_e2_stream(file_path: Path) -> list[dict[str, Any]]:
+def _parse_e2_lines(lines: Iterable[str]) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
-    with file_path.open("r", encoding="utf-8", errors="ignore") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if "||" not in line:
-                continue
-            head_s, payload_s = line.split("||", 1)
-            payload_s = payload_s.rstrip("|")
-            try:
-                head = json.loads(head_s)
-                payload = json.loads(payload_s)
-            except json.JSONDecodeError:
-                continue
-            if head.get("type") == "DOCHEAD":
-                cur = {"head": payload, "records": []}
-                docs.append(cur)
-            elif cur is not None:
-                cur["records"].append((head, payload))
+    for raw_line in lines:
+        line = raw_line.strip()
+        if "||" not in line:
+            continue
+        head_s, payload_s = line.split("||", 1)
+        payload_s = payload_s.rstrip("|")
+        try:
+            head = json.loads(head_s)
+            payload = json.loads(payload_s)
+        except json.JSONDecodeError:
+            continue
+        if head.get("type") == "DOCHEAD":
+            cur = {"head": payload, "records": []}
+            docs.append(cur)
+        elif cur is not None:
+            cur["records"].append((head, payload))
     return docs
+
+
+def _parse_e2_stream(file_path: Path) -> list[dict[str, Any]]:
+    with file_path.open("r", encoding="utf-8", errors="ignore") as f:
+        return _parse_e2_lines(f)
+
+
+def _load_epro2_docs(archive_path: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Read an EasyEDA Pro .epro2 ZIP archive containing an .epru document stream directly offline."""
+    if not zipfile.is_zipfile(archive_path):
+        raise ValueError(f"Archive '{archive_path.name}' is not a valid .epro2 ZIP container.")
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        epru_names = [n for n in zf.namelist() if n.lower().endswith(".epru")]
+        if not epru_names:
+            raise ValueError(
+                f"Archive '{archive_path.name}' does not contain an .epru stream. "
+                "Open it in JLCEDA Pro v4.1+ and save/export as an .eprj3 folder project first."
+            )
+        epru_name = sorted(epru_names, key=lambda n: -zf.getinfo(n).file_size)[0]
+        raw_text = zf.read(epru_name).decode("utf-8", errors="ignore")
+        return archive_path.stem, _parse_e2_lines(raw_text.splitlines())
 
 
 def _resolve_project_dir(project_path: Path) -> tuple[Path, str]:
     p = project_path.resolve()
-    if p.is_file() and p.suffix.lower() in (".epro", ".epro2"):
+    if p.is_file() and p.suffix.lower() == ".epro":
         raise ValueError(
-            f"Archive format '{p.suffix}' is a packaged EasyEDA Pro archive rather than an unpacked .eprj3 folder. "
+            f"Archive format '{p.suffix}' is a legacy EasyEDA Pro archive rather than an unpacked .eprj3 folder. "
             "Open it in JLCEDA Pro v4.1+ and save/export as an .eprj3 folder project first."
         )
     if p.is_file() and p.suffix.lower() == ".eprj3":
@@ -72,7 +93,7 @@ def _resolve_project_dir(project_path: Path) -> tuple[Path, str]:
         if eprj_files:
             return p, eprj_files[0].stem
         return p, p.name
-    raise FileNotFoundError(f"Project path does not exist or is not an .eprj3 project: {project_path}")
+    raise FileNotFoundError(f"Project path does not exist or is not an .eprj3/.epro2 project: {project_path}")
 
 
 def _extract_value_raw(dev_attrs: dict[str, Any], comp_attrs: dict[str, Any]) -> str | None:
@@ -90,6 +111,11 @@ _CONN_DESIGNATOR_RE = re.compile(
 _MECH_CONN_ONLY_KEYWORDS = (
     "pinheader", "pin2x", "pin1x", "phonejack", "ddr4", "ddr3", "dimm",
     "rj45", "wafer", "jst-", "xh2.54", "ph2.0", "header 2x", "header_2",
+    "db2e", "kf301", "kf2edg", "kf128", "phoenix", "terminal",
+)
+_SURGE_DIODE_ONLY_KEYWORDS = (
+    "3r090", "gdt", "gas discharge", "tvs", "esd", "smbj", "smaj", "smcj", "pesd",
+    "b5819", "ss34", "sk106", "schottky", "diode", "rectifier", "sod-", "sma(", "smb(", "smc(",
 )
 _CONN_META_KEYWORDS = (
     *_MECH_CONN_ONLY_KEYWORDS,
@@ -134,6 +160,8 @@ def _infer_component_kind(
             return "OTHER"
         if any(kw in part_fp_blob for kw in _MECH_CONN_ONLY_KEYWORDS):
             return "CONN"
+        if pad_count <= 3 and any(kw in meta_blob for kw in _SURGE_DIODE_ONLY_KEYWORDS):
+            return "OTHER"
         return "IC"
     if any(kw in meta_blob for kw in _CONN_META_KEYWORDS):
         return "CONN"
@@ -149,23 +177,27 @@ def _infer_component_kind(
 
 
 def _extract_symbol_pin_map(doc: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
-    """Extract (uuid, title, {pin_number: pin_name}) from a SYMBOL document in .epcb2 or .esch2."""
+    """Extract (uuid, title, {pin_number: pin_name}) from a SYMBOL document in .epcb2/.esch2/.epru (order-independent)."""
     uuid = str(doc["head"].get("uuid", "") or "")
     title = ""
     pin_ids: set[str] = set()
-    pin_attrs: dict[str, dict[str, str]] = {}
+    all_attrs: dict[str, dict[str, str]] = {}
     for head, payload in doc["records"]:
         t = head.get("type")
         if t == "META":
             title = str(payload.get("title", "") or "")
         elif t == "PIN":
-            pin_ids.add(str(head.get("id", "")))
+            pid = str(head.get("id", ""))
+            if pid:
+                pin_ids.add(pid)
         elif t == "ATTR":
             parent_id = str(payload.get("parentId", ""))
-            if parent_id in pin_ids:
-                pin_attrs.setdefault(parent_id, {})[str(payload.get("key", ""))] = str(payload.get("value", ""))
+            if parent_id:
+                all_attrs.setdefault(parent_id, {})[str(payload.get("key", ""))] = str(payload.get("value", ""))
     pin_map: dict[str, str] = {}
-    for attrs in pin_attrs.values():
+    # Two-pass join: ATTR records may precede PIN records in user-library / imported symbols (e.g. MAX485/SP3485)!
+    for pid in pin_ids:
+        attrs = all_attrs.get(pid, {})
         pnum = (attrs.get("Pin Number") or attrs.get("NUMBER") or "").strip()
         pname = (attrs.get("Pin Name") or attrs.get("NAME") or "").strip()
         if pnum and pname:
@@ -379,40 +411,56 @@ def load_json_snapshot(json_path: str | Path) -> ProjectSnapshot:
 
 
 def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
-    """Parse an .eprj3 folder project (or portable .json snapshot) offline."""
+    """Parse an .eprj3 folder project, .epro2 archive, or portable .json snapshot offline."""
     p = Path(project_path)
     if p.is_file() and p.suffix.lower() == ".json":
         return load_json_snapshot(p)
 
-    proj_dir, proj_name = _resolve_project_dir(p)
-    pcb_files = sorted((proj_dir / "pcb").glob("*.epcb2")) if (proj_dir / "pcb").exists() else []
+    is_epro2 = p.is_file() and p.suffix.lower() == ".epro2"
+    if is_epro2:
+        proj_name, docs = _load_epro2_docs(p.resolve())
+        source_label = p.name
+        snapshot = ProjectSnapshot(
+            project_name=proj_name,
+            project_path=str(p.resolve()).replace("\\", "/"),
+            mode="offline_only",
+        )
+        symbols_by_uuid: dict[str, dict[str, str]] = {}
+        symbols_by_title: dict[str, dict[str, str]] = {}
+        des_to_sym_uuid: dict[str, str] = {}
+        dev_to_sym_uuid: dict[str, str] = {}
+    else:
+        proj_dir, proj_name = _resolve_project_dir(p)
+        pcb_files = sorted((proj_dir / "pcb").glob("*.epcb2")) if (proj_dir / "pcb").exists() else []
 
-    snapshot = ProjectSnapshot(
-        project_name=proj_name,
-        project_path=str(p.resolve()).replace("\\", "/"),
-        mode="offline_only",
-    )
+        snapshot = ProjectSnapshot(
+            project_name=proj_name,
+            project_path=str(p.resolve()).replace("\\", "/"),
+            mode="offline_only",
+        )
 
-    if not pcb_files:
-        snapshot.warnings.append(f"No .epcb2 file found under {proj_dir / 'pcb'}")
-        return snapshot
+        if not pcb_files:
+            snapshot.warnings.append(f"No .epcb2 file found under {proj_dir / 'pcb'}")
+            return snapshot
 
-    # Prefer non-CBB main PCB files, breaking ties by largest file size (avoids picking tiny CBB1.epcb2 stubs!)
-    pcb_files_ranked = sorted(
-        pcb_files,
-        key=lambda f: (f.stem.upper().startswith("CBB"), -f.stat().st_size, f.name.lower()),
-    )
-    pcb_file = pcb_files_ranked[0]
-    if len(pcb_files) > 1:
-        snapshot.warnings.append(f"Multiple .epcb2 files found; auditing main PCB: {pcb_file.name}")
+        # Prefer non-CBB main PCB files, breaking ties by largest file size (avoids picking tiny CBB1.epcb2 stubs!)
+        pcb_files_ranked = sorted(
+            pcb_files,
+            key=lambda f: (f.stem.upper().startswith("CBB"), -f.stat().st_size, f.name.lower()),
+        )
+        pcb_file = pcb_files_ranked[0]
+        source_label = pcb_file.name
+        if len(pcb_files) > 1:
+            snapshot.warnings.append(f"Multiple .epcb2 files found; auditing main PCB: {pcb_file.name}")
 
-    docs = _parse_e2_stream(pcb_file)
+        docs = _parse_e2_stream(pcb_file)
+        # Seed symbol pin maps from schematic *.esch2 sheets first (sch/**/*.esch2 and sheet/*.esch2),
+        # then merge with embedded SYMBOL docs in .epcb2 so missing .epcb2 symbols still resolve cleanly.
+        symbols_by_uuid, symbols_by_title, des_to_sym_uuid, dev_to_sym_uuid = _collect_schematic_symbol_maps(proj_dir)
+
     devices: dict[str, dict[str, Any]] = {}
     footprints: dict[str, dict[str, Any]] = {}
-    # Seed symbol pin maps from schematic *.esch2 sheets first (sch/**/*.esch2 and sheet/*.esch2),
-    # then merge with embedded SYMBOL docs in .epcb2 so missing .epcb2 symbols still resolve cleanly.
-    symbols_by_uuid, symbols_by_title, des_to_sym_uuid, dev_to_sym_uuid = _collect_schematic_symbol_maps(proj_dir)
-    pcb_main: dict[str, Any] | None = None
+    pcb_candidates: list[dict[str, Any]] = []
 
     for doc in docs:
         dt = doc["head"].get("docType")
@@ -428,6 +476,24 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 symbols_by_uuid.setdefault(sym_uuid, {}).update(pin_map)
             if title and pin_map:
                 symbols_by_title.setdefault(title, {}).update(pin_map)
+        elif dt in ("SCH_PAGE", "SCH", "SHEET"):
+            comp_attrs_sch: dict[str, dict[str, str]] = {}
+            for head, payload in doc["records"]:
+                if head.get("type") == "ATTR":
+                    parent_id = str(payload.get("parentId", ""))
+                    key = str(payload.get("key", ""))
+                    val = payload.get("value")
+                    if parent_id and key and val is not None:
+                        comp_attrs_sch.setdefault(parent_id, {})[key] = str(val)
+            for attrs_s in comp_attrs_sch.values():
+                sym_uuid = attrs_s.get("Symbol", "").strip()
+                des = attrs_s.get("Designator", "").strip()
+                dev_uuid = attrs_s.get("Device", "").strip()
+                if sym_uuid:
+                    if des:
+                        des_to_sym_uuid.setdefault(des, sym_uuid)
+                    if dev_uuid:
+                        dev_to_sym_uuid.setdefault(dev_uuid, sym_uuid)
         elif dt == "FOOTPRINT":
             title = ""
             origin_x = 0.0
@@ -455,11 +521,24 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
             }
             footprints[uuid] = {"title": title, "pads": pads}
         elif dt == "PCB":
-            pcb_main = doc
+            pcb_candidates.append(doc)
 
-    if pcb_main is None:
-        snapshot.warnings.append(f"No main PCB document found inside {pcb_file.name}")
+    if not pcb_candidates:
+        snapshot.warnings.append(f"No main PCB document found inside {source_label}")
         return snapshot
+
+    # Rank multiple PCB documents cleanly by (component_count, routing_primitive_count) instead of last-one-wins
+    def _pcb_score(d: dict[str, Any]) -> tuple[int, int]:
+        c_cnt = sum(1 for h, _ in d["records"] if h.get("type") == "COMPONENT")
+        r_cnt = sum(1 for h, _ in d["records"] if h.get("type") in ("LINE", "VIA", "POUR", "REGION"))
+        return (c_cnt, r_cnt)
+
+    pcb_main = max(pcb_candidates, key=_pcb_score)
+    if len(pcb_candidates) > 1:
+        main_title = next((p.get("title") for h, p in pcb_main["records"] if h.get("type") == "META"), "")
+        snapshot.warnings.append(
+            f"Multiple PCB documents ({len(pcb_candidates)}) found inside {source_label}; selected '{main_title or pcb_main['head'].get('uuid')}'."
+        )
 
     raw_comps: dict[str, dict[str, Any]] = {}
     comp_attrs: dict[str, dict[str, str]] = {}
@@ -625,11 +704,12 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
             else:
                 c_pads[pnum] = PadInfo(pad_number=pnum, net=net_name, symbol_name=sname, coord_source="none")
 
-        lcsc_c = dev_attrs.get("Supplier Part") or None
-        mfr = dev_attrs.get("Manufacturer Part") or dev_meta.get("title") or None
+        lcsc_c = dev_attrs.get("Supplier Part") or attrs.get("Supplier Part") or None
+        mfr = dev_attrs.get("Manufacturer Part") or attrs.get("Manufacturer Part") or dev_meta.get("title") or attrs.get("Name") or None
         fp_title = fp_info.get("title") or dev_attrs.get("Supplier Footprint") or attrs.get("PCB Footprint") or None
+        merged_dev_attrs = {**attrs, **dev_attrs}
         kind = _infer_component_kind(
-            des, len(c_pads), dev_attrs, mfr_part=str(mfr or ""), footprint_name=str(fp_title or "")
+            des, len(c_pads), merged_dev_attrs, mfr_part=str(mfr or ""), footprint_name=str(fp_title or "")
         )
         pdf_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", mfr or lcsc_c or des) if kind == "IC" else None
 

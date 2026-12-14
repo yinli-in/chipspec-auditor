@@ -28,17 +28,24 @@ GND_PIN_RE = re.compile(
 NC_PIN_RE = re.compile(r"^(?:NC\d*|N/C|DNC)$", re.I)
 RESET_ONLY_RE = re.compile(r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$)", re.I)
 ENABLE_ONLY_RE = re.compile(
-    r"(?:^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$)",
+    r"(?:^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^ON/?OFF$|^ON_OFF$|^ONOFF$|"
+    r"^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$)",
     re.I,
 )
 MCU_BOOT_PIN_RE = re.compile(r"(?:BOOT\d+$)", re.I)
 RESET_BOOT_PIN_RE = re.compile(
     r"(?:^N?RST(?:[_-]?[NL])?#?$|^N?RESET(?:[_-]?[NL])?#?$|^RES$|^RUN$|^LRESET#?$|^PERSTB$|"
-    r"^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$|"
+    r"^EN(?:[_-]?[NL])?#?$|^CE(?:[_-]?[NL])?#?$|^SHDN(?:[_-]?[NL])?#?$|^ON/?OFF$|^ON_OFF$|^ONOFF$|"
+    r"^N?SLEEP#?$|^STBY#?$|^MUTE#?$|^SD#?$|"
     r"^N?FAULT#?$|BOOT\d+$)",
     re.I,
 )
-DCDC_FB_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:V?FB\d*|COMP\d*))$", re.I)
+INTERNAL_CAP_PIN_RE = re.compile(
+    r"^(?:VCAP(?:[_-]?\d+)?|TOCAP\d*|CEXT\d*|VREG_?CAP\d*|LDO_?CAP\d*|CBP\d*|BYP(?:ASS)?\d*)$",
+    re.I,
+)
+REF_RES_PIN_RE = re.compile(r"^(?:EXRES\d*|RSET\d*|RBIAS\d*|IREF\d*|REXT\d*)$", re.I)
+DCDC_FB_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:V?FB\d*|FEEDBACK\d*|COMP\d*))$", re.I)
 DCDC_SW_PIN_RE = re.compile(r"^(?:(?:VREG_)?(?:SW\d*|LX\d*|PHASE\d*))$", re.I)
 DCDC_BOOT_PIN_RE = re.compile(r"^(?:BST\d*|BOOT\d*)$", re.I)
 DIFF_BUS_PIN_RE = re.compile(r"^(?:CAN_?H|CAN_?L|RS485_?[AB])$", re.I)
@@ -48,12 +55,32 @@ ANALOG_IN_PIN_RE = re.compile(r"(?:^\d*IN[+-]$|IN[+-]$)", re.I)
 CLOCK_PIN_RE = re.compile(r"(?:OSC\d*_?(?:IN|OUT)|XTAL|XC?IN|XC?OUT|CLK)", re.I)
 
 
-def _matches_pin_tokens(sname: str, pattern: re.Pattern[str]) -> bool:
-    """Match single or slash-separated compound pin names (e.g. 'VDD/VDDA', 'VSS/VSSA')."""
-    if pattern.match(sname):
+def _clean_pin_name(sname: str) -> str:
+    """Normalize EasyEDA active-low tildes (~RE~ -> RE) and surrounding whitespace."""
+    s = (sname or "").strip()
+    if len(s) >= 2 and s.startswith("~") and s.endswith("~"):
+        s = s[1:-1].strip()
+    elif s.startswith("~"):
+        s = s[1:].strip()
+    return s
+
+
+def _strip_pin_parens(sname: str) -> str:
+    """Strip mechanical/alias parenthetical annotations like 'VOUT(TAB)' -> 'VOUT', 'PB2-BOOT1(PB2)' -> 'PB2-BOOT1'."""
+    return re.sub(r"\([^)]*\)", "", _clean_pin_name(sname)).strip()
+
+
+def _matches_pin_tokens(sname: str, pattern: re.Pattern[str], *, any_token: bool = False) -> bool:
+    """Match pin names including parenthesized/hyphenated/slash-separated aliases."""
+    raw = _clean_pin_name(sname)
+    stripped = _strip_pin_parens(raw)
+    if pattern.match(raw) or (stripped and pattern.match(stripped)):
         return True
-    if "/" in sname:
-        tokens = [tok.strip() for tok in sname.split("/") if tok.strip()]
+    if any_token:
+        tokens = [tok.strip() for tok in re.split(r"[/,\s()\-]+", raw) if tok.strip()]
+        return any(pattern.match(tok) for tok in tokens)
+    if "/" in stripped:
+        tokens = [tok.strip() for tok in stripped.split("/") if tok.strip()]
         return bool(tokens) and all(pattern.match(tok) for tok in tokens)
     return False
 
@@ -74,7 +101,8 @@ def _is_power_rail_net(net: str) -> bool:
     return bool(
         re.match(
             r"^(?:\+?V?\d+(?:\.\d+)?V[A-Z0-9_]*|\+?\d+V\d+[A-Z0-9_]*|P\d+(?:\.\d+)?V[A-Z0-9_]*|"
-            r"VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF|VSYS|SYS(?:_PWR|_V\w*)?|AVDD|DVDD|PVDD)",
+            r"VCC|VDD|VBUS|VIN|VOUT|VBAT|VREF|VSYS|SYS(?:_PWR|_V\w*)?|AVDD|DVDD|PVDD|"
+            r"[A-Z0-9]+_(?:\+?\d+(?:\.\d+)?V\w*|\+?\d+V\d+\w*|VCC\w*|VDD\w*|AVDD\w*|DVDD\w*|PVDD\w*|VBUS\w*|VIN\w*|VOUT\w*|VBAT\w*))",
             n,
         )
     )
@@ -201,28 +229,192 @@ def _find_resistors_between_nets(
     net_b: str | None = None,
     *,
     to_gnd: bool = False,
+    extra_gnd_nets: set[str] | None = None,
+    ref_x: float | None = None,
+    ref_y: float | None = None,
 ) -> list[dict[str, Any]]:
     """Find 2-pin resistors between net_a and either net_b or any GND net."""
     if not net_a:
         return []
+    gnd_extra = {g.strip().upper() for g in (extra_gnd_nets or set()) if g and g.strip()}
+
+    def _is_gnd(n: str) -> bool:
+        return is_gnd_net(n) or (n.strip().upper() in gnd_extra)
+
     found: list[dict[str, Any]] = []
     for c in snapshot.components:
         if not c.is_resistor or len(c.pads) != 2:
             continue
         p_vals = list(c.pads.values())
         n0, n1 = p_vals[0].net, p_vals[1].net
-        matched = False
+        mp = None
         if to_gnd:
-            matched = (n0 == net_a and is_gnd_net(n1)) or (n1 == net_a and is_gnd_net(n0))
+            if n0 == net_a and _is_gnd(n1):
+                mp = p_vals[0]
+            elif n1 == net_a and _is_gnd(n0):
+                mp = p_vals[1]
         elif net_b:
-            matched = (n0 == net_a and n1 == net_b) or (n1 == net_a and n0 == net_b)
-        if matched:
-            found.append({
+            if n0 == net_a and n1 == net_b:
+                mp = p_vals[0]
+            elif n1 == net_a and n0 == net_b:
+                mp = p_vals[1]
+        if mp is not None:
+            entry: dict[str, Any] = {
                 "designator": c.designator,
                 "value": c.value_raw,
                 "resistance_ohm": parse_resistance_ohm(c.value_raw),
-            })
+            }
+            if ref_x is not None and ref_y is not None and mp.x_mil is not None and mp.y_mil is not None:
+                entry["distance_mm"] = round(mil_to_mm(math.hypot(mp.x_mil - ref_x, mp.y_mil - ref_y)), 2)
+            found.append(entry)
     return found
+
+
+def _find_diff_termination_resistors(
+    snapshot: ProjectSnapshot,
+    pos_net: str,
+    neg_net: str,
+    *,
+    max_hops: int = 3,
+) -> list[dict[str, Any]]:
+    """
+    Find differential bus termination resistors (e.g. 120Ohm CAN/RS485) both directly between
+    (pos_net, neg_net) AND across series industrial protection elements:
+      - 4-pin common-mode chokes (IND/OTHER with 2 pads on the bus pair and 2 pads on the protected side)
+      - 2-pin series protection (ferrite beads/inductors, PTCs/fuses, low-ohm <=50Ohm series resistors, jumpers)
+      - Switchable termination (a resistor in series with a 2-pin jumper/header between the bus pair)
+    """
+    if not pos_net or not neg_net or pos_net == neg_net:
+        return []
+
+    def _is_non_bus_rail(n: str) -> bool:
+        return (not n) or is_gnd_net(n) or _is_power_rail_net(n)
+
+    def _is_series_pass_2pin(c: ComponentInfo) -> bool:
+        if len(c.pads) != 2:
+            return False
+        if c.kind == "IND":
+            return True
+        if c.is_resistor:
+            ohm = parse_resistance_ohm(c.value_raw)
+            return ohm is not None and ohm <= 50.0
+        # PTC / Fuse / Ferrite bead / 2-pin jumper/header
+        des_u = c.designator.upper()
+        meta = f"{c.manufacturer_part or ''} {c.value_raw or ''} {c.footprint_name or ''}".lower()
+        if des_u.startswith(("F", "PTC", "FB", "JP", "J", "P")) or any(
+            kw in meta for kw in ("ptc", "fuse", "ferrite", "bead", "jumper", "choke")
+        ):
+            return True
+        return False
+
+    results: list[dict[str, Any]] = []
+    seen_res: set[str] = set()
+    visited_pairs: set[frozenset[str]] = {frozenset((pos_net, neg_net))}
+    frontier: list[tuple[str, str, list[str], int]] = [(pos_net, neg_net, [], 1)]
+
+    while frontier:
+        p_net, n_net, via_path, depth = frontier.pop(0)
+        # 1. Direct resistors bridging current pair (p_net, n_net)
+        for r in _find_resistors_between_nets(snapshot, p_net, n_net):
+            if r["designator"] in seen_res:
+                continue
+            seen_res.add(r["designator"])
+            r_out = dict(r)
+            r_out["hop_depth"] = depth
+            r_out["via_path"] = list(via_path)
+            r_out["bridged_nets"] = [p_net, n_net]
+            results.append(r_out)
+
+        # 2. Switchable termination: 2-pin resistor (>=50Ohm) + 2-pin jumper/switch in series between (p_net, n_net)
+        for c in snapshot.components:
+            if not c.is_resistor or len(c.pads) != 2 or c.designator in seen_res:
+                continue
+            r_ohm_cand = parse_resistance_ohm(c.value_raw)
+            if r_ohm_cand is not None and r_ohm_cand < 50.0:
+                continue
+            p_vals = list(c.pads.values())
+            rn0, rn1 = p_vals[0].net, p_vals[1].net
+            mid_net = None
+            target_net = None
+            if rn0 == p_net and not _is_non_bus_rail(rn1) and rn1 != n_net:
+                mid_net, target_net = rn1, n_net
+            elif rn1 == p_net and not _is_non_bus_rail(rn0) and rn0 != n_net:
+                mid_net, target_net = rn0, n_net
+            elif rn0 == n_net and not _is_non_bus_rail(rn1) and rn1 != p_net:
+                mid_net, target_net = rn1, p_net
+            elif rn1 == n_net and not _is_non_bus_rail(rn0) and rn0 != p_net:
+                mid_net, target_net = rn0, p_net
+            if mid_net and target_net:
+                for sw in snapshot.components:
+                    if sw.designator == c.designator or len(sw.pads) != 2:
+                        continue
+                    snets = {p.net for p in sw.pads.values()}
+                    if snets == {mid_net, target_net} and (
+                        sw.kind == "CONN" or sw.designator.upper().startswith(("J", "P", "JP", "SW", "S"))
+                    ):
+                        seen_res.add(c.designator)
+                        results.append({
+                            "designator": c.designator,
+                            "value": c.value_raw,
+                            "resistance_ohm": parse_resistance_ohm(c.value_raw),
+                            "hop_depth": depth + 1,
+                            "via_path": via_path + [f"{sw.designator}(JUMPER/SWITCH)"],
+                            "bridged_nets": [p_net, n_net],
+                            "switchable_termination": True,
+                        })
+                        break
+
+        if depth >= max_hops:
+            continue
+
+        # 3. Penetrate 4-pin common-mode chokes bridging (p_net, n_net) -> protected pair (p2, n2)
+        for c in snapshot.components:
+            if len(c.pads) == 4 and c.kind in ("IND", "OTHER"):
+                c_nets = [p.net for p in c.pads.values() if p.net]
+                if p_net in c_nets and n_net in c_nets:
+                    other_nets = sorted({n for n in c_nets if n not in (p_net, n_net) and not _is_non_bus_rail(n)})
+                    if len(other_nets) == 2:
+                        pair_key = frozenset(other_nets)
+                        if pair_key not in visited_pairs:
+                            visited_pairs.add(pair_key)
+                            frontier.append((other_nets[0], other_nets[1], via_path + [f"{c.designator}({c.kind})"], depth + 1))
+
+        # 4. Penetrate 2-pin series protection (ferrite/PTC/fuse/<=50Ohm series R) on p_net and n_net
+        p_nexts: list[tuple[str, str]] = []
+        n_nexts: list[tuple[str, str]] = []
+        for c in snapshot.components:
+            if not _is_series_pass_2pin(c):
+                continue
+            p_vals = list(c.pads.values())
+            cn0, cn1 = p_vals[0].net, p_vals[1].net
+            if cn0 == p_net and not _is_non_bus_rail(cn1) and cn1 != n_net:
+                p_nexts.append((cn1, f"{c.designator}({c.kind})"))
+            elif cn1 == p_net and not _is_non_bus_rail(cn0) and cn0 != n_net:
+                p_nexts.append((cn0, f"{c.designator}({c.kind})"))
+            if cn0 == n_net and not _is_non_bus_rail(cn1) and cn1 != p_net:
+                n_nexts.append((cn1, f"{c.designator}({c.kind})"))
+            elif cn1 == n_net and not _is_non_bus_rail(cn0) and cn0 != p_net:
+                n_nexts.append((cn0, f"{c.designator}({c.kind})"))
+        for pn2, pv in p_nexts:
+            for nn2, nv in n_nexts:
+                if pn2 != nn2:
+                    pair_key = frozenset((pn2, nn2))
+                    if pair_key not in visited_pairs:
+                        visited_pairs.add(pair_key)
+                        frontier.append((pn2, nn2, via_path + [f"{pv}/{nv}"], depth + 1))
+        # Also allow asymmetric single-leg advance (e.g. one leg has a PTC/series resistor)
+        for pn2, pv in p_nexts:
+            pair_key = frozenset((pn2, n_net))
+            if pair_key not in visited_pairs:
+                visited_pairs.add(pair_key)
+                frontier.append((pn2, n_net, via_path + [pv], depth + 1))
+        for nn2, nv in n_nexts:
+            pair_key = frozenset((p_net, nn2))
+            if pair_key not in visited_pairs:
+                visited_pairs.add(pair_key)
+                frontier.append((p_net, nn2, via_path + [nv], depth + 1))
+
+    return results
 
 
 def discover_usb_typec_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
@@ -350,8 +542,9 @@ def discover_ic_tasks(
     floating_analog: list[str] = []
 
     # Detect generically whether this IC is a switching DC-DC regulator or RS485/CAN transceiver
-    ic_sym_names = {(p.symbol_name or "").strip().upper() for p in ic.pads.values() if p.symbol_name}
-    is_switching_reg = any(DCDC_SW_PIN_RE.match(s) or DCDC_FB_PIN_RE.match(s) for s in ic_sym_names)
+    ic_sym_names = {_clean_pin_name(p.symbol_name or "").upper() for p in ic.pads.values() if p.symbol_name}
+    ic_sym_stripped = {_strip_pin_parens(p.symbol_name or "").upper() for p in ic.pads.values() if p.symbol_name}
+    is_switching_reg = any(DCDC_SW_PIN_RE.match(s) or DCDC_FB_PIN_RE.match(s) for s in ic_sym_stripped)
     is_rs485_ic = any(RS485_CTRL_PIN_RE.match(s) for s in ic_sym_names) and ({"A", "B"} <= ic_sym_names)
     # Include the IC's own GND pin net(s) (e.g. BAT_N on battery-protection ICs like DW01+G!)
     ic_gnd_nets = {
@@ -360,17 +553,17 @@ def discover_ic_tasks(
         if p.net.strip() and p.symbol_name and _matches_pin_tokens(p.symbol_name.strip(), GND_PIN_RE)
     }
 
-    # Check differential industrial bus pair (CANH/CANL or RS485 A/B) for 120-ohm termination resistor
+    # Check differential industrial bus pair (CANH/CANL or RS485 A/B), penetrating chokes/PTCs/series R
     diff_pair_nets: dict[str, tuple[str, str]] = {}
     for pnum, pad in ic.pads.items():
-        sn = (pad.symbol_name or "").strip().upper()
+        sn = _clean_pin_name(pad.symbol_name or "").upper()
         if sn in ("CANH", "CAN_H", "CANL", "CAN_L", "RS485_A", "RS485_B") or (is_rs485_ic and sn in ("A", "B")):
             diff_pair_nets[sn] = (pnum, pad.net.strip())
     for pos_k, neg_k, bus_label in (("CANH", "CANL", "CAN"), ("CAN_H", "CAN_L", "CAN"), ("RS485_A", "RS485_B", "RS485"), ("A", "B", "RS485")):
         if pos_k in diff_pair_nets and neg_k in diff_pair_nets:
             p_pos, n_pos = diff_pair_nets[pos_k]
             p_neg, n_neg = diff_pair_nets[neg_k]
-            term_res = _find_resistors_between_nets(snapshot, n_pos, n_neg) if (n_pos and n_neg) else []
+            term_res = _find_diff_termination_resistors(snapshot, n_pos, n_neg) if (n_pos and n_neg) else []
             tasks.append({
                 "task_id": f"{ic.designator}_{bus_label}_DIFF_BUS",
                 "category": "industrial_bus_interface",
@@ -383,14 +576,91 @@ def discover_ic_tasks(
             })
             break
 
+    # Active crystal oscillator pair (OSC_IN/OSC_OUT, XI/XO, XTAL1/XTAL2, XIN/XOUT)
+    xtal_pin_map: dict[str, tuple[str, Any]] = {}
     for pnum, pad in ic.pads.items():
-        sname = (pad.symbol_name or "").strip()
+        s_clean = _strip_pin_parens(pad.symbol_name or "").upper()
+        tokens = [tok for tok in re.split(r"[/,\s()\-]+", s_clean) if tok]
+        for tok in tokens:
+            if tok in ("OSC_IN", "OSC_OUT", "OSC32_IN", "OSC32_OUT", "XI", "XO", "XIN", "XOUT", "XTAL1", "XTAL2"):
+                xtal_pin_map.setdefault(tok, (pnum, pad))
+    for k_in, k_out, label in (
+        ("OSC_IN", "OSC_OUT", "HSE_OSC"),
+        ("OSC32_IN", "OSC32_OUT", "LSE_OSC32"),
+        ("XI", "XO", "XTAL"),
+        ("XIN", "XOUT", "XTAL"),
+        ("XTAL1", "XTAL2", "XTAL"),
+    ):
+        if k_in in xtal_pin_map and k_out in xtal_pin_map:
+            p_in, pad_in = xtal_pin_map[k_in]
+            p_out, pad_out = xtal_pin_map[k_out]
+            n_in, n_out = pad_in.net.strip(), pad_out.net.strip()
+            if n_in and n_out:
+                xtals = [
+                    {"designator": c.designator, "part": c.manufacturer_part or c.value_raw}
+                    for c in snapshot.components
+                    if (c.kind == "XTAL" or c.designator.upper().startswith(("X", "Y")))
+                    and {n_in, n_out}.issubset({op.net for op in c.pads.values()})
+                ]
+                caps_in = find_caps_to_gnd(snapshot, n_in, pad_in.x_mil, pad_in.y_mil, extra_gnd_nets=ic_gnd_nets)
+                caps_out = find_caps_to_gnd(snapshot, n_out, pad_out.x_mil, pad_out.y_mil, extra_gnd_nets=ic_gnd_nets)
+                fb_res = _find_resistors_between_nets(snapshot, n_in, n_out)
+                tasks.append({
+                    "task_id": f"{ic.designator}_{label}_XTAL_OSC",
+                    "category": "crystal_oscillator",
+                    "pin_in": f"Pin {p_in}({pad_in.symbol_name})={n_in}",
+                    "pin_out": f"Pin {p_out}({pad_out.symbol_name})={n_out}",
+                    "crystals_detected": xtals,
+                    "load_caps_in": caps_in,
+                    "load_caps_out": caps_out,
+                    "parallel_feedback_resistors": fb_res,
+                })
+
+    for pnum, pad in ic.pads.items():
+        sname = _clean_pin_name(pad.symbol_name or "")
+        s_base = _strip_pin_parens(sname)
         net = pad.net.strip()
-        if not sname or NC_PIN_RE.match(sname) or _matches_pin_tokens(sname, GND_PIN_RE):
+        if not sname or NC_PIN_RE.match(s_base) or _matches_pin_tokens(sname, GND_PIN_RE):
             continue
 
-        # DC-DC switching regulator specific universal roles (FB divider, SW/PHASE inductor, BST/BOOT bootstrap cap)
-        if is_switching_reg and DCDC_FB_PIN_RE.match(sname) and net:
+        # Internal LDO / core stabilization capacitor pins (e.g. STM32 VCAP_1/VCAP_2, W5500 TOCAP, BYP)
+        if _matches_pin_tokens(sname, INTERNAL_CAP_PIN_RE):
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets) if net else []
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_INTERNAL_CAP",
+                "category": "internal_regulator_cap",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "caps_to_gnd": caps,
+                "layout_baseline": (
+                    {"deterministic_layout_flag": "FLOATING_INTERNAL_CAP_PIN", "baseline_note": f"Internal regulator cap pin {sname} is unconnected."}
+                    if not net else evaluate_power_cap_baseline(caps, b)
+                ),
+            })
+            continue
+
+        # External precision bias/reference resistor pins (e.g. W5500 EXRES1, PHY RSET/RBIAS)
+        if _matches_pin_tokens(sname, REF_RES_PIN_RE):
+            ref_res = (
+                _find_resistors_between_nets(
+                    snapshot, net, to_gnd=True, extra_gnd_nets=ic_gnd_nets, ref_x=pad.x_mil, ref_y=pad.y_mil
+                )
+                if net else []
+            )
+            tasks.append({
+                "task_id": f"{ic.designator}_PIN{pnum}_{sname}_REF_RESISTOR",
+                "category": "external_reference_resistor",
+                "pin": pnum,
+                "symbol": sname,
+                "net": net,
+                "resistors_to_gnd": ref_res,
+                "net_2hop": get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}},
+            })
+            continue
+
+        # DC-DC switching regulator specific universal roles (FB/FEEDBACK, SW/PHASE/OUTPUT, BST/BOOT)
+        if is_switching_reg and DCDC_FB_PIN_RE.match(s_base) and net:
             tasks.append({
                 "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_FEEDBACK",
                 "category": "dcdc_feedback",
@@ -401,7 +671,7 @@ def discover_ic_tasks(
             })
             continue
 
-        if is_switching_reg and DCDC_SW_PIN_RE.match(sname) and net:
+        if is_switching_reg and (DCDC_SW_PIN_RE.match(s_base) or s_base.upper() == "OUTPUT") and net:
             tasks.append({
                 "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_SWITCH",
                 "category": "dcdc_switch_node",
@@ -412,7 +682,7 @@ def discover_ic_tasks(
             })
             continue
 
-        if is_switching_reg and DCDC_BOOT_PIN_RE.match(sname):
+        if is_switching_reg and DCDC_BOOT_PIN_RE.match(s_base):
             tasks.append({
                 "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DCDC_BOOTSTRAP",
                 "category": "dcdc_bootstrap",
@@ -423,26 +693,50 @@ def discover_ic_tasks(
             })
             continue
 
-        if _matches_pin_tokens(sname, POWER_PIN_RE) and net and not is_gnd_net(net) and net not in ic_gnd_nets:
-            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets)
-            if _is_power_rail_net(net) or caps:
+        if _matches_pin_tokens(sname, POWER_PIN_RE):
+            if not net:
+                # Bare VREF (without '+') is often an optional reference OUTPUT (e.g. CAN transceiver VCC/2 Vref)
+                is_bare_vref = s_base.upper() == "VREF"
+                flag_name = "FLOATING_OPTIONAL_VREF" if is_bare_vref else "FLOATING_POWER_PIN"
+                note_text = (
+                    f"Reference pin {sname} is unconnected; check datasheet whether it is an optional VREF output (may float) or mandatory input."
+                    if is_bare_vref
+                    else f"Power pin {sname} has no net connected in the netlist."
+                )
                 tasks.append({
-                    "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
+                    "task_id": f"{ic.designator}_PIN{pnum}_{sname}_POWER_FLOATING",
                     "category": "power_decoupling",
                     "pin": pnum,
                     "symbol": sname,
-                    "net": net,
-                    "caps_to_gnd": caps,
-                    "layout_baseline": evaluate_power_cap_baseline(caps, b),
+                    "net": "",
+                    "floating_power_pin": not is_bare_vref,
+                    "caps_to_gnd": [],
+                    "layout_baseline": {
+                        "deterministic_layout_flag": flag_name,
+                        "baseline_note": note_text,
+                    },
                 })
                 continue
+            if not is_gnd_net(net) and net not in ic_gnd_nets:
+                caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets)
+                if _is_power_rail_net(net) or caps:
+                    tasks.append({
+                        "task_id": f"{ic.designator}_PIN{pnum}_{sname}_DECOUPLING",
+                        "category": "power_decoupling",
+                        "pin": pnum,
+                        "symbol": sname,
+                        "net": net,
+                        "caps_to_gnd": caps,
+                        "layout_baseline": evaluate_power_cap_baseline(caps, b),
+                    })
+                    continue
 
-        if RESET_BOOT_PIN_RE.search(sname):
-            tied_to_rail = bool(net and _is_power_rail_net(net))
-            # Only collect dedicated RC/reset caps when NOT tied directly to a global power rail
-            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil) if (net and not tied_to_rail) else []
+        if _matches_pin_tokens(sname, RESET_BOOT_PIN_RE, any_token=True):
+            tied_to_rail = bool(net and (_is_power_rail_net(net) or is_gnd_net(net) or net in ic_gnd_nets))
+            # Only collect dedicated RC/reset caps when NOT tied directly to a global power/GND rail
+            caps = find_caps_to_gnd(snapshot, net, pad.x_mil, pad.y_mil, extra_gnd_nets=ic_gnd_nets) if (net and not tied_to_rail) else []
             sub = (
-                {"net": net, "rail_summary": f"Tied directly to power rail '{net}' (global rail peers omitted)"}
+                {"net": net, "rail_summary": f"Tied directly to rail '{net}' (global rail peers omitted)"}
                 if tied_to_rail
                 else (get_net_2hop_subgraph(snapshot, net, exclude_designator=ic.designator) if net else {"net": "", "hop1": [], "hop2": {}})
             )
@@ -457,7 +751,7 @@ def discover_ic_tasks(
             }
             if tied_to_rail:
                 entry["tied_to_power_rail"] = net
-            if (RESET_ONLY_RE.search(sname) or ENABLE_ONLY_RE.search(sname)) and caps and caps[0]["distance_mm"] is not None:
+            if (_matches_pin_tokens(sname, RESET_ONLY_RE, any_token=True) or _matches_pin_tokens(sname, ENABLE_ONLY_RE, any_token=True)) and caps and caps[0]["distance_mm"] is not None:
                 nearest = caps[0]
                 if nearest["distance_mm"] > b.reset_cap_max_mm:
                     entry["layout_baseline"] = {

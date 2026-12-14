@@ -16,7 +16,14 @@ from .tool_registry import dispatch_tool, list_mcp_tools
 
 
 def _default_spec_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / "chipspecs"
+    # Prefer repo-root chipspecs/ during editable/dev runs; fall back to wheel-bundled data/chipspecs/
+    repo_specs = Path(__file__).resolve().parents[2] / "chipspecs"
+    if repo_specs.is_dir():
+        return repo_specs
+    bundled_specs = Path(__file__).resolve().parent / "data" / "chipspecs"
+    if bundled_specs.is_dir():
+        return bundled_specs
+    return repo_specs
 
 
 def _emit_json(payload: Any) -> int:
@@ -98,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p_spdf.add_argument("--pdf-dir", required=True)
     p_spdf.add_argument("--pdf-id", required=True)
     p_spdf.add_argument("--query", required=True)
-    p_spdf.add_argument("--max-hits", type=int, default=5)
+    p_spdf.add_argument("--max-hits", type=int, default=10)
 
     p_rpdf = sub.add_parser("read-pdf", help="Read one or multiple pages from a cached datasheet PDF")
     p_rpdf.add_argument("--pdf-dir", required=True)

@@ -46,7 +46,7 @@ class ComponentInfo:
             return True
         if self.designator.upper().startswith("C") and not self.designator.upper().startswith(("CN", "CG")):
             return True
-        if self.value_raw and any(u in self.value_raw.lower() for u in ("pf", "nf", "uf", "µf", "mf")):
+        if self.value_raw is not None and any(u in str(self.value_raw).lower() for u in ("pf", "nf", "uf", "µf", "mf")):
             return True
         return False
 
@@ -56,7 +56,7 @@ class ComponentInfo:
             return True
         if self.designator.upper().startswith("R") and not self.designator.upper().startswith("RN"):
             return True
-        if self.value_raw and ("ω" in self.value_raw.lower() or "ohm" in self.value_raw.lower()):
+        if self.value_raw is not None and ("ω" in str(self.value_raw).lower() or "ohm" in str(self.value_raw).lower()):
             return True
         return False
 

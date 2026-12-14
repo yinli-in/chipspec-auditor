@@ -1,0 +1,76 @@
+{
+  "schema_version": "1.0",
+  "spec_id": "tlv75733pdbvr_sot23_5",
+  "part_name": "TLV75733PDBVR",
+  "manufacturer": "Texas Instruments",
+  "category": "ldo",
+  "package": "SOT-23-5",
+  "match": {
+    "lcsc_parts": ["C485517"],
+    "manufacturer_parts": ["TLV75733PDBVR", "TLV75733PDBVT"],
+    "footprint_hints": ["SOT-23-5"]
+  },
+  "datasheet": {
+    "document": "TI TLV757P 1-A, Low-IQ, Small-Size, Low-Dropout Regulator (SBVS320)",
+    "revision": "SBVS320",
+    "url": "https://www.ti.com/lit/ds/symlink/tlv757p.pdf",
+    "verified_by_human": true
+  },
+  "pins": {
+    "1": { "name": "IN", "role": "power_in", "description": "Input supply voltage" },
+    "2": { "name": "GND", "role": "gnd", "description": "Ground reference" },
+    "3": { "name": "EN", "role": "enable", "description": "Enable input; do not leave floating" },
+    "4": { "name": "NC", "role": "nc", "description": "No internal connection" },
+    "5": { "name": "OUT", "role": "power_out", "description": "Regulated 3.3V output" }
+  },
+  "rules": [
+    {
+      "id": "TLV757_GND_CONN",
+      "domain": "schematic",
+      "kind": "pin_must_connect_gnd",
+      "title": "GND 引脚 (Pin 2) 须连接至系统地网络",
+      "severity": "error",
+      "datasheet_ref": "TI TLV757P Datasheet (SBVS320), Pin Configuration and Functions (DBV SOT-23-5)",
+      "params": { "pin": "2" }
+    },
+    {
+      "id": "TLV757_EN_NOT_FLOAT",
+      "domain": "schematic",
+      "kind": "pin_not_floating",
+      "title": "EN 使能引脚 (Pin 3) 禁止悬空",
+      "severity": "error",
+      "datasheet_ref": "TI TLV757P Datasheet (SBVS320), Pin Configuration and Functions (EN Pin)",
+      "params": { "pin": "3" }
+    },
+    {
+      "id": "TLV757_CIN_DECOUPLING",
+      "domain": "both",
+      "kind": "decoupling_cap",
+      "title": "输入脚 IN (Pin 1) 须就近配置 >= 1uF 陶瓷输入去耦电容 (建议 <= 4.0mm)",
+      "severity": "error",
+      "datasheet_ref": "TI TLV757P Datasheet (SBVS320), Layout Guidelines (Input Capacitor Placement)",
+      "params": {
+        "pin": "1",
+        "gnd_pin": "2",
+        "min_capacitance_uf": 1.0,
+        "max_distance_mm": 4.0,
+        "prefer_same_layer": true
+      }
+    },
+    {
+      "id": "TLV757_COUT_DECOUPLING",
+      "domain": "both",
+      "kind": "decoupling_cap",
+      "title": "输出脚 OUT (Pin 5) 须就近配置 >= 1uF 陶瓷输出稳定电容 (建议 <= 4.0mm)",
+      "severity": "error",
+      "datasheet_ref": "TI TLV757P Datasheet (SBVS320), Layout Guidelines (Output Capacitor Placement)",
+      "params": {
+        "pin": "5",
+        "gnd_pin": "2",
+        "min_capacitance_uf": 1.0,
+        "max_distance_mm": 4.0,
+        "prefer_same_layer": true
+      }
+    }
+  ]
+}

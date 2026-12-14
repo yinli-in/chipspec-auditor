@@ -584,6 +584,224 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
         self.assertEqual(res_copper_only["intruding_vias"], [])
         self.assertEqual(len(res_copper_only["intruding_pours"]), 1)
 
+    def test_round5_epro2_attr_before_pin_multihop_choke_term_industrial_pins_and_rail_ties(self) -> None:
+        """Anonymous regression for Round 5: .epro2 offline stream, ATTR-before-PIN symbols, choke-penetrating 120Ohm, and industrial pin roles."""
+        import zipfile
+
+        # 1. Native .epro2 ZIP containing .epru with ATTR preceding PIN + 2 PCB docs (richest selected) + terminal/GDT filter
+        epru_lines = [
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym_485"}|',
+            '{"type":"ATTR","ticket":2,"id":"a1"}||{"parentId":"p1","key":"Pin Name","value":"RO"}|',
+            '{"type":"ATTR","ticket":3,"id":"a2"}||{"parentId":"p1","key":"Pin Number","value":"1"}|',
+            '{"type":"PIN","ticket":4,"id":"p1"}||{}|',
+            '{"type":"ATTR","ticket":5,"id":"a3"}||{"parentId":"p2","key":"Pin Name","value":"~RE~"}|',
+            '{"type":"ATTR","ticket":6,"id":"a4"}||{"parentId":"p2","key":"Pin Number","value":"2"}|',
+            '{"type":"PIN","ticket":7,"id":"p2"}||{}|',
+            '{"type":"ATTR","ticket":8,"id":"a5"}||{"parentId":"p3","key":"Pin Name","value":"A"}|',
+            '{"type":"ATTR","ticket":9,"id":"a6"}||{"parentId":"p3","key":"Pin Number","value":"6"}|',
+            '{"type":"PIN","ticket":10,"id":"p3"}||{}|',
+            '{"type":"ATTR","ticket":11,"id":"a7"}||{"parentId":"p4","key":"Pin Name","value":"B"}|',
+            '{"type":"ATTR","ticket":12,"id":"a8"}||{"parentId":"p4","key":"Pin Number","value":"7"}|',
+            '{"type":"PIN","ticket":13,"id":"p4"}||{}|',
+            '{"type":"META","ticket":14}||{"title":"GENERIC_485"}|',
+            '{"type":"DOCHEAD","ticket":15}||{"docType":"FOOTPRINT","uuid":"fp_sop8"}|',
+            '{"type":"PAD","ticket":16}||{"num":"1","centerX":0,"centerY":0,"layerId":1}|',
+            '{"type":"PAD","ticket":17}||{"num":"2","centerX":0,"centerY":50,"layerId":1}|',
+            '{"type":"PAD","ticket":18}||{"num":"6","centerX":200,"centerY":50,"layerId":1}|',
+            '{"type":"PAD","ticket":19}||{"num":"7","centerX":200,"centerY":0,"layerId":1}|',
+            '{"type":"DOCHEAD","ticket":20}||{"docType":"FOOTPRINT","uuid":"fp_3p"}|',
+            '{"type":"PAD","ticket":21}||{"num":"1","centerX":0,"centerY":0,"layerId":1}|',
+            '{"type":"PAD","ticket":22}||{"num":"2","centerX":50,"centerY":0,"layerId":1}|',
+            '{"type":"PAD","ticket":23}||{"num":"3","centerX":100,"centerY":0,"layerId":1}|',
+            # Primary richer PCB (3 components)
+            '{"type":"DOCHEAD","ticket":24}||{"docType":"PCB","uuid":"pcb_main"}|',
+            '{"type":"META","ticket":25}||{"title":"PCB_MAIN"}|',
+            '{"type":"COMPONENT","ticket":26,"id":"c1"}||{"x":100,"y":100,"layerId":1,"rotation":0}|',
+            '{"type":"ATTR","ticket":27}||{"parentId":"c1","key":"Designator","value":"U10"}|',
+            '{"type":"ATTR","ticket":28}||{"parentId":"c1","key":"Symbol","value":"sym_485"}|',
+            '{"type":"ATTR","ticket":29}||{"parentId":"c1","key":"Footprint","value":"fp_sop8"}|',
+            '{"type":"PAD_NET","ticket":30}||{"componentId":"c1","padNum":"6","netName":"BUS_A_IC"}|',
+            '{"type":"PAD_NET","ticket":31}||{"componentId":"c1","padNum":"7","netName":"BUS_B_IC"}|',
+            '{"type":"COMPONENT","ticket":32,"id":"c2"}||{"x":300,"y":100,"layerId":1,"rotation":0}|',
+            '{"type":"ATTR","ticket":33}||{"parentId":"c2","key":"Designator","value":"U25"}|',
+            '{"type":"ATTR","ticket":34}||{"parentId":"c2","key":"Manufacturer Part","value":"DB2EVM-3.81-8P-GN"}|',
+            '{"type":"ATTR","ticket":35}||{"parentId":"c2","key":"Footprint","value":"fp_3p"}|',
+            '{"type":"COMPONENT","ticket":36,"id":"c3"}||{"x":400,"y":100,"layerId":1,"rotation":0}|',
+            '{"type":"ATTR","ticket":37}||{"parentId":"c3","key":"Designator","value":"U5"}|',
+            '{"type":"ATTR","ticket":38}||{"parentId":"c3","key":"Manufacturer Part","value":"3R090A-5S"}|',
+            '{"type":"ATTR","ticket":39}||{"parentId":"c3","key":"Footprint","value":"fp_3p"}|',
+            # Secondary empty stub PCB placed AFTER main PCB (must NOT overwrite pcb_main!)
+            '{"type":"DOCHEAD","ticket":40}||{"docType":"PCB","uuid":"pcb_stub"}|',
+            '{"type":"META","ticket":41}||{"title":"PCB_STUB"}|',
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            epro2_path = Path(td) / "synthetic_comm.epro2"
+            with zipfile.ZipFile(epro2_path, "w") as zf:
+                zf.writestr("synthetic_comm.epru", "\n".join(epru_lines))
+            snap_ep = parse_eprj3_offline(epro2_path)
+            by_d = {c.designator: c for c in snap_ep.components}
+            self.assertEqual(by_d["U10"].kind, "IC")
+            self.assertEqual(by_d["U10"].pads["1"].symbol_name, "RO")
+            self.assertEqual(by_d["U10"].pads["2"].symbol_name, "~RE~")
+            self.assertEqual(by_d["U10"].pads["6"].symbol_name, "A")
+            self.assertEqual(by_d["U25"].kind, "CONN")
+            self.assertEqual(by_d["U5"].kind, "OTHER")
+
+        # 2. Multi-hop choke penetration + industrial pins (VCAP, EXRES1, VOUT(TAB), ON/OFF->GL_GND, EN->GL_5V, floating VBAT, XTAL_OSC)
+        u_can = ComponentInfo(
+            primitive_id="id_ucan", designator="U2", manufacturer_part="GENERIC_CAN", lcsc_part="C1",
+            x_mil=0.0, y_mil=0.0, layer=1, kind="IC",
+            pads={
+                "3": PadInfo("3", "GL_3V", 0.0, 0.0, 1, "cli_rotated", "VCC"),
+                "6": PadInfo("6", "CAN_L_IC", 40.0, 0.0, 1, "cli_rotated", "CANL"),
+                "7": PadInfo("7", "CAN_H_IC", 40.0, 40.0, 1, "cli_rotated", "CANH"),
+            },
+        )
+        # 4-pin common-mode choke bridging (CAN_L_IC, CAN_H_IC) -> (CAN_L_PROT, CAN_H_PROT)
+        l_cmc = ComponentInfo(
+            primitive_id="id_lcmc", designator="L2", value_raw="CMC", manufacturer_part="B82793", lcsc_part="C2",
+            x_mil=100.0, y_mil=20.0, layer=1, kind="IND",
+            pads={
+                "1": PadInfo("1", "CAN_L_IC", 80.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "CAN_H_IC", 80.0, 40.0, 1, "cli_rotated"),
+                "3": PadInfo("3", "CAN_L_PROT", 120.0, 0.0, 1, "cli_rotated"),
+                "4": PadInfo("4", "CAN_H_PROT", 120.0, 40.0, 1, "cli_rotated"),
+            },
+        )
+        r_120 = ComponentInfo(
+            primitive_id="id_r120", designator="R7", value_raw="120Ω", manufacturer_part="RES", lcsc_part="C3",
+            x_mil=160.0, y_mil=20.0, layer=1, kind="RES",
+            pads={
+                "1": PadInfo("1", "CAN_L_PROT", 160.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "CAN_H_PROT", 160.0, 40.0, 1, "cli_rotated"),
+            },
+        )
+        # 2.2Ohm series resistor + 2-pin external connector must NOT be falsely listed as switchable termination
+        r_ser = ComponentInfo(
+            primitive_id="id_rser", designator="R4", value_raw="2.2Ω", manufacturer_part="RES", lcsc_part="C4",
+            x_mil=200.0, y_mil=0.0, layer=1, kind="RES",
+            pads={
+                "1": PadInfo("1", "CAN_L_PROT", 200.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "CAN_L_EXT", 240.0, 0.0, 1, "cli_rotated"),
+            },
+        )
+        h_ext = ComponentInfo(
+            primitive_id="id_hext", designator="H1", value_raw="CONN2", manufacturer_part="CONN", lcsc_part="C5",
+            x_mil=280.0, y_mil=20.0, layer=1, kind="CONN",
+            pads={
+                "1": PadInfo("1", "CAN_L_EXT", 280.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "CAN_H_PROT", 280.0, 40.0, 1, "cli_rotated"),
+            },
+        )
+        # Switchable 120Ohm termination via jumper JP1 on an RS485 transceiver
+        u_485 = ComponentInfo(
+            primitive_id="id_u485", designator="U10", manufacturer_part="GENERIC_485", lcsc_part="C6",
+            x_mil=500.0, y_mil=0.0, layer=1, kind="IC",
+            pads={
+                "1": PadInfo("1", "RX", 500.0, 0.0, 1, "cli_rotated", "RO"),
+                "2": PadInfo("2", "EN485", 500.0, 20.0, 1, "cli_rotated", "~RE~"),
+                "6": PadInfo("6", "RS485_A", 540.0, 0.0, 1, "cli_rotated", "A"),
+                "7": PadInfo("7", "RS485_B", 540.0, 20.0, 1, "cli_rotated", "B"),
+            },
+        )
+        r_sw120 = ComponentInfo(
+            primitive_id="id_rsw", designator="R77", value_raw="120R", manufacturer_part="RES", lcsc_part="C7",
+            x_mil=580.0, y_mil=0.0, layer=1, kind="RES",
+            pads={
+                "1": PadInfo("1", "RS485_A", 580.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "RS485_TERM_MID", 580.0, 20.0, 1, "cli_rotated"),
+            },
+        )
+        jp_term = ComponentInfo(
+            primitive_id="id_jp", designator="JP1", value_raw="HDR2", manufacturer_part="HDR", lcsc_part="C8",
+            x_mil=610.0, y_mil=0.0, layer=1, kind="CONN",
+            pads={
+                "1": PadInfo("1", "RS485_TERM_MID", 610.0, 0.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "RS485_B", 610.0, 20.0, 1, "cli_rotated"),
+            },
+        )
+        # Industrial MCU + ETH + Buck + LDO pins
+        u_mcu = ComponentInfo(
+            primitive_id="id_mcu", designator="U1", manufacturer_part="GENERIC_MCU", lcsc_part="C9",
+            x_mil=800.0, y_mil=0.0, layer=1, kind="IC",
+            pads={
+                "6": PadInfo("6", "", 800.0, 0.0, 1, "cli_rotated", "VBAT"),
+                "12": PadInfo("12", "OSC_IN_N", 800.0, 20.0, 1, "cli_rotated", "PH0-OSC_IN(PH0)"),
+                "13": PadInfo("13", "OSC_OUT_N", 800.0, 40.0, 1, "cli_rotated", "PH1-OSC_OUT(PH1)"),
+                "37": PadInfo("37", "BOOT1_N", 800.0, 60.0, 1, "cli_rotated", "PB2-BOOT1(PB2)"),
+                "49": PadInfo("49", "VCAP1_N", 800.0, 80.0, 1, "cli_rotated", "VCAP_1"),
+                "10": PadInfo("10", "EXRES_N", 800.0, 100.0, 1, "cli_rotated", "EXRES1"),
+            },
+        )
+        x1 = ComponentInfo(
+            primitive_id="id_x1", designator="X1", value_raw="25MHz", manufacturer_part="XTAL", lcsc_part="C10",
+            x_mil=850.0, y_mil=30.0, layer=1, kind="XTAL",
+            pads={
+                "1": PadInfo("1", "OSC_IN_N", 850.0, 20.0, 1, "cli_rotated"),
+                "3": PadInfo("3", "OSC_OUT_N", 850.0, 40.0, 1, "cli_rotated"),
+            },
+        )
+        c_vcap = _cap("C30", "2.2uF", "VCAP1_N", "GL_GND", 840.0, 80.0)
+        c_x1 = _cap("C23", "18pF", "OSC_IN_N", "GL_GND", 840.0, 20.0)
+        c_x2 = _cap("C24", "18pF", "OSC_OUT_N", "GL_GND", 840.0, 40.0)
+        r_exres = ComponentInfo(
+            primitive_id="id_rex", designator="R32", value_raw="12.4kΩ", manufacturer_part="RES", lcsc_part="C11",
+            x_mil=840.0, y_mil=100.0, layer=1, kind="RES",
+            pads={
+                "1": PadInfo("1", "EXRES_N", 840.0, 100.0, 1, "cli_rotated"),
+                "2": PadInfo("2", "GL_GND", 880.0, 100.0, 1, "cli_rotated"),
+            },
+        )
+        u_buck = ComponentInfo(
+            primitive_id="id_buck", designator="U26", manufacturer_part="GENERIC_BUCK", lcsc_part="C12",
+            x_mil=1000.0, y_mil=0.0, layer=1, kind="IC",
+            pads={
+                "1": PadInfo("1", "GL_5V", 1000.0, 0.0, 1, "cli_rotated", "VIN"),
+                "2": PadInfo("2", "BUCK_SW", 1000.0, 20.0, 1, "cli_rotated", "OUTPUT"),
+                "3": PadInfo("3", "BUCK_FB", 1000.0, 40.0, 1, "cli_rotated", "FEEDBACK"),
+                "4": PadInfo("4", "GL_GND", 1000.0, 60.0, 1, "cli_rotated", "ON/OFF"),
+                "5": PadInfo("5", "GL_5V", 1000.0, 80.0, 1, "cli_rotated", "EN"),
+            },
+        )
+        u_ldo = ComponentInfo(
+            primitive_id="id_ldo", designator="U24", manufacturer_part="GENERIC_LDO", lcsc_part="C13",
+            x_mil=1200.0, y_mil=0.0, layer=1, kind="IC",
+            pads={"2": PadInfo("2", "GL2_3V", 1200.0, 0.0, 1, "cli_rotated", "VOUT(TAB)")},
+        )
+        c_far_gnd = _cap("C66", "100nF", "GL_5V", "GL_GND", 2000.0, 2000.0)
+
+        snap = ProjectSnapshot(
+            "r5_ind_synth", "/tmp/r5.json", "json_snapshot",
+            [u_can, l_cmc, r_120, r_ser, h_ext, u_485, r_sw120, jp_term, u_mcu, x1, c_vcap, c_x1, c_x2, r_exres, u_buck, u_ldo, c_far_gnd],
+        )
+        ctx = inspect_ic_context(snap, ["U2", "U10", "U1", "U26", "U24"])
+        by_ic = {ic["designator"]: {t["task_id"]: t for t in ic["discovered_tasks"]} for ic in ctx["ics"]}
+
+        # Choke-penetrated 120Ohm found cleanly, 2.2Ohm NOT falsely included
+        can_terms = by_ic["U2"]["U2_CAN_DIFF_BUS"]["termination_resistors_between_pair"]
+        self.assertEqual([r["designator"] for r in can_terms], ["R7"])
+        self.assertEqual(can_terms[0]["via_path"], ["L2(IND)"])
+        self.assertEqual(can_terms[0]["hop_depth"], 2)
+
+        # Switchable 120R via JP1 found cleanly
+        rs485_terms = by_ic["U10"]["U10_RS485_DIFF_BUS"]["termination_resistors_between_pair"]
+        self.assertEqual([r["designator"] for r in rs485_terms], ["R77"])
+        self.assertTrue(rs485_terms[0].get("switchable_termination"))
+
+        # Industrial MCU/ETH/Buck/LDO pins & no false EXCEEDS_BASELINE on GL_GND / GL_5V ties
+        self.assertEqual(by_ic["U1"]["U1_PIN6_VBAT_POWER_FLOATING"]["layout_baseline"]["deterministic_layout_flag"], "FLOATING_POWER_PIN")
+        self.assertIn("U1_PIN37_PB2-BOOT1(PB2)_CTRL", by_ic["U1"])
+        self.assertEqual(by_ic["U1"]["U1_PIN49_VCAP_1_INTERNAL_CAP"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertEqual(by_ic["U1"]["U1_PIN10_EXRES1_REF_RESISTOR"]["resistors_to_gnd"][0]["resistance_ohm"], 12400.0)
+        self.assertEqual(by_ic["U1"]["U1_HSE_OSC_XTAL_OSC"]["crystals_detected"][0]["designator"], "X1")
+        self.assertIn("U26_PIN2_OUTPUT_DCDC_SWITCH", by_ic["U26"])
+        self.assertIn("U26_PIN3_FEEDBACK_DCDC_FEEDBACK", by_ic["U26"])
+        self.assertEqual(by_ic["U26"]["U26_PIN4_ON/OFF_CTRL"].get("tied_to_power_rail"), "GL_GND")
+        self.assertNotIn("layout_baseline", by_ic["U26"]["U26_PIN4_ON/OFF_CTRL"])
+        self.assertEqual(by_ic["U26"]["U26_PIN5_EN_CTRL"].get("tied_to_power_rail"), "GL_5V")
+        self.assertNotIn("layout_baseline", by_ic["U26"]["U26_PIN5_EN_CTRL"])
+        self.assertIn("U24_PIN2_VOUT(TAB)_DECOUPLING", by_ic["U24"])
+
 
 if __name__ == "__main__":
     unittest.main()
