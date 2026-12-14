@@ -15,6 +15,93 @@ def _point_to_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    """Exact ray-casting point-in-polygon test supporting arbitrary concave / L-shaped polygons."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        # Check on-edge boundary first
+        if _point_to_seg_dist(px, py, x1, y1, x2, y2) <= 1e-9:
+            return True
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_int:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def _segments_intersect(
+    ax: float, ay: float, bx: float, by: float,
+    cx: float, cy: float, dx: float, dy: float,
+) -> bool:
+    def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def _on_seg(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> bool:
+        return min(px, rx) - 1e-9 <= qx <= max(px, rx) + 1e-9 and min(py, ry) - 1e-9 <= qy <= max(py, ry) + 1e-9
+
+    o1 = _orient(ax, ay, bx, by, cx, cy)
+    o2 = _orient(ax, ay, bx, by, dx, dy)
+    o3 = _orient(cx, cy, dx, dy, ax, ay)
+    o4 = _orient(cx, cy, dx, dy, bx, by)
+
+    if (o1 > 1e-12 and o2 < -1e-12 or o1 < -1e-12 and o2 > 1e-12) and (
+        o3 > 1e-12 and o4 < -1e-12 or o3 < -1e-12 and o4 > 1e-12
+    ):
+        return True
+    if abs(o1) <= 1e-12 and _on_seg(ax, ay, cx, cy, bx, by):
+        return True
+    if abs(o2) <= 1e-12 and _on_seg(ax, ay, dx, dy, bx, by):
+        return True
+    if abs(o3) <= 1e-12 and _on_seg(cx, cy, ax, ay, dx, dy):
+        return True
+    if abs(o4) <= 1e-12 and _on_seg(cx, cy, bx, by, dx, dy):
+        return True
+    return False
+
+
+def _seg_to_seg_dist(
+    ax: float, ay: float, bx: float, by: float,
+    cx: float, cy: float, dx: float, dy: float,
+) -> float:
+    if _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+        return 0.0
+    return min(
+        _point_to_seg_dist(ax, ay, cx, cy, dx, dy),
+        _point_to_seg_dist(bx, by, cx, cy, dx, dy),
+        _point_to_seg_dist(cx, cy, ax, ay, bx, by),
+        _point_to_seg_dist(dx, dy, ax, ay, bx, by),
+    )
+
+
+def _point_to_poly_dist(px: float, py: float, poly: list[tuple[float, float]]) -> float:
+    if _point_in_polygon(px, py, poly):
+        return 0.0
+    best = float("inf")
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        best = min(best, _point_to_seg_dist(px, py, x1, y1, x2, y2))
+        x1, y1 = x2, y2
+    return best
+
+
+def _seg_intersects_polygon(
+    x1: float, y1: float, x2: float, y2: float, poly: list[tuple[float, float]], pad_margin: float = 0.0
+) -> bool:
+    if _point_in_polygon(x1, y1, poly) or _point_in_polygon(x2, y2, poly):
+        return True
+    px1, py1 = poly[-1]
+    for px2, py2 in poly:
+        if _seg_to_seg_dist(x1, y1, x2, y2, px1, py1, px2, py2) <= pad_margin:
+            return True
+        px1, py1 = px2, py2
+    return False
+
+
 def _seg_intersects_rect(
     x1: float, y1: float, x2: float, y2: float,
     rx1: float, ry1: float, rx2: float, ry2: float,
@@ -69,17 +156,21 @@ def inspect_region_keepout(
     prohibit_types: list[str] | None = None,
     circle_center_mil: tuple[float, float] | None = None,
     circle_radius_mil: float | None = None,
+    polygon_mil: list[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """
     Zero-hallucination physical scan of traces, vias, copper pours, and component pads inside a PCB keepout region.
     Automatically expands EasyEDA Multi-Layer (layer=12) across all copper layers, supports exact circular
-    PROHIBIT geometry (preventing 45-degree AABB corner false positives), and respects `prohibit_types`.
+    and arbitrary concave/L-shaped polygon PROHIBIT geometry (preventing AABB notch/corner false positives),
+    and respects `prohibit_types`.
     """
     rx1, rx2 = min(x1_mil, x2_mil), max(x1_mil, x2_mil)
     ry1, ry2 = min(y1_mil, y2_mil), max(y1_mil, y2_mil)
     layer_set = set(layers)
     ptypes = {str(p).upper() for p in (prohibit_types or []) if str(p).strip()}
     is_circle = circle_center_mil is not None and circle_radius_mil is not None and circle_radius_mil > 0.0
+    is_poly = (not is_circle) and bool(polygon_mil) and len(polygon_mil or []) >= 3
+    geom_kind = "circle" if is_circle else ("polygon" if is_poly else "rect")
 
     check_traces = (not ptypes) or bool(ptypes & {"TRACK", "TRACE", "ROUTING", "LINE", "ALL"})
     check_vias = (not ptypes) or bool(ptypes & {"VIA", "TRACK", "ROUTING", "ALL"})
@@ -92,25 +183,41 @@ def inspect_region_keepout(
             return _point_to_seg_dist(cx, cy, t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil) <= (
                 circle_radius_mil + max(t.width_mil, 0.0) / 2.0
             )
+        if is_poly:
+            assert polygon_mil is not None
+            # Quick AABB reject before exact concave polygon edge/interior check
+            hw = max(t.width_mil, 0.0) / 2.0
+            if not _seg_intersects_rect(
+                t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil,
+                rx1 - hw, ry1 - hw, rx2 + hw, ry2 + hw,
+            ):
+                return False
+            return _seg_intersects_polygon(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, polygon_mil, pad_margin=hw)
         return _seg_intersects_rect(t.start_x_mil, t.start_y_mil, t.end_x_mil, t.end_y_mil, rx1, ry1, rx2, ry2)
 
     def _via_hits(v) -> bool:
+        vr = max(v.via_diameter_mil, 0.0) / 2.0
         if is_circle:
             assert circle_center_mil is not None and circle_radius_mil is not None
             cx, cy = circle_center_mil
-            return math.hypot(v.center_x_mil - cx, v.center_y_mil - cy) <= (
-                circle_radius_mil + max(v.via_diameter_mil, 0.0) / 2.0
-            )
-        return (
-            (rx1 - v.via_diameter_mil / 2.0 <= v.center_x_mil <= rx2 + v.via_diameter_mil / 2.0)
-            and (ry1 - v.via_diameter_mil / 2.0 <= v.center_y_mil <= ry2 + v.via_diameter_mil / 2.0)
-        )
+            return math.hypot(v.center_x_mil - cx, v.center_y_mil - cy) <= (circle_radius_mil + vr)
+        if is_poly:
+            assert polygon_mil is not None
+            if not ((rx1 - vr <= v.center_x_mil <= rx2 + vr) and (ry1 - vr <= v.center_y_mil <= ry2 + vr)):
+                return False
+            return _point_to_poly_dist(v.center_x_mil, v.center_y_mil, polygon_mil) <= vr
+        return (rx1 - vr <= v.center_x_mil <= rx2 + vr) and (ry1 - vr <= v.center_y_mil <= ry2 + vr)
 
     def _pad_hits(px: float, py: float) -> bool:
         if is_circle:
             assert circle_center_mil is not None and circle_radius_mil is not None
             cx, cy = circle_center_mil
             return math.hypot(px - cx, py - cy) <= circle_radius_mil
+        if is_poly:
+            assert polygon_mil is not None
+            if not ((rx1 <= px <= rx2) and (ry1 <= py <= ry2)):
+                return False
+            return _point_in_polygon(px, py, polygon_mil)
         return (rx1 <= px <= rx2) and (ry1 <= py <= ry2)
 
     intruding_lines = [
@@ -176,6 +283,7 @@ def inspect_region_keepout(
     return {
         "zone_id": zone_id,
         "description": description,
+        "geometry": geom_kind,
         "layers": sorted(layer_set),
         "multi_layer_expanded": MULTI_LAYER_ID in layer_set,
         "prohibit_types": sorted(ptypes),
@@ -194,6 +302,7 @@ def inspect_all_keepout_zones(snapshot: ProjectSnapshot) -> list[dict[str, Any]]
             snapshot, z.x1_mil, z.y1_mil, z.x2_mil, z.y2_mil, [z.layer],
             zone_id=z.zone_id, description=z.description, prohibit_types=z.prohibit_types,
             circle_center_mil=z.circle_center_mil, circle_radius_mil=z.circle_radius_mil,
+            polygon_mil=z.polygon_mil,
         )
         for z in snapshot.keepout_zones
     ]

@@ -39,6 +39,7 @@ class ComponentInfo:
     pads: dict[str, PadInfo] = field(default_factory=dict)
     kind: str = "OTHER"  # "IC" | "CAP" | "RES" | "IND" | "LED" | "XTAL" | "CONN" | "OTHER"
     pdf_id: str | None = None
+    dnp: bool = False
 
     @property
     def is_capacitor(self) -> bool:
@@ -106,6 +107,7 @@ class KeepoutZone:
     prohibit_types: list[str] = field(default_factory=list)
     circle_center_mil: tuple[float, float] | None = None
     circle_radius_mil: float | None = None
+    polygon_mil: list[tuple[float, float]] | None = None
 
 
 @dataclass

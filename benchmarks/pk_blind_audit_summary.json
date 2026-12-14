@@ -158,6 +158,24 @@
       "b22_three_vendor_verbatim_backfill": "44/44 (100%, 0 failed, 0 schema/honesty errors)",
       "mcp_10_tool_schema_and_live_8step_pipeline": "PASS (all 10 schemas aligned + live mcp-serve subprocess discover->inspect->search->read->hydrate->diff verified)",
       "notes": "Round 6 exposed and fixed: I2C pull-up detection with parallel R_eq & wrong-pulldown check, V33/V50 rail recognition eliminating false MISSING_PULLUP, SPI Flash /WP /HOLD /CS, USB 2.0 D+/D- series-R & ESD, analog VIO/DACVREF/ADCVREF, screw/inductor/BTB non-IC filter, 5 complex diff_audit_snapshots regressions (same-distance cap shrink, parallel HF cap removal, keepout outer-pour filter, EN/USB-C/I2C/SPI regressions, component_changes), tool_registry search_pdf_pages max_hits default drift (5->10), PDF control-char sanitization, and 1k-20kOhm honesty guard."
+    },
+    {
+      "board": "dreamnotenough/wish2board (B62 CAN + INA219 + ADS1115 + dual TMP75 + USB-C + I2C, 49 parts, 7 ICs) + easyeda/easyeda-viewer (RA6E2/H610 polygon keepouts + ESP32S31 19-IC batch)",
+      "date": "2026-12-14",
+      "polygon_keepout_aabb_false_positives_eliminated": {
+        "RA6E2": "traces 2 -> 0, vias 0 -> 0 (2 polygon zones)",
+        "H610": "traces 25 -> 0, vias 5 -> 0 (14 polygon zones)"
+      },
+      "b62_cross_vendor_e2e_blind_audit_and_render": {
+        "gemini_flash": {"cli_calls": 15, "verified_quotes": "19/19", "failed_quotes": 0, "status_counts": {"PASS": 19, "NOT_IN_DATASHEET": 1, "FAIL": 0}, "rendered_html_bytes": 35381, "rendered_md_bytes": 14216},
+        "deepseek_v4_flash_via_codex": {"cli_calls": 18, "verified_quotes": "19/19", "failed_quotes": 0, "status_counts": {"PASS": 17, "NOT_IN_DATASHEET": 2, "UNKNOWN": 1, "FAIL": 0}, "rendered_html_bytes": 40201, "rendered_md_bytes": 16022}
+      },
+      "b62_two_vendor_verbatim_backfill": "38/38 (100%, 0 failed, 0 schema/honesty errors)",
+      "b62_two_vendor_false_positive_fails": 0,
+      "b62_exact_status_agreement": "18/20 (90.0%; 100% agreement on 0 FAILs and all INA219/TMP75 VS, CAN, and I2C checks)",
+      "mcp_11_tool_schema_and_live_9step_pipeline": "PASS (all 11 unified tools aligned + live mcp-serve discover->inspect->search->read->hydrate->diff->render verified)",
+      "clean_venv_wheel_install_no_pythonpath": "PASS (validate-specs, list-tools=11, render-report HTML=11599B/MD=2802B w/ diff, and 46/46 unit tests)",
+      "notes": "Round 7 exposed and fixed: DNP/NC/NM/Add-into-BOM=No placeholder exclusion across decoupling/CAN/I2C/USB-C (with excluded_dnp_* disclosure), exact concave/L-shaped polygon keepout geometry (eliminating 32/32 AABB false positives on RA6E2+H610), European/no-F/suffix/milliohm-vs-Megaohm/EIA cap value parsing (2u2, 100n, 104, 0R, 4K7/1%, 10mOhm vs 10MOhm), ferrite-bead isolated analog supply tracing & VS supply pin recognition (INA219/TMP75), and zero-dependency single-file offline HTML/Markdown 3-column report renderer (render_audit_report / render-report). Note: Claude Code worker returned HTTP 403 insufficient balance during this round."
     }
   ]
 }

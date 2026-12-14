@@ -970,6 +970,171 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_eprj3_offline(bad_ep)
 
+    def test_round7_dnp_exclusion_concave_polygon_keepout_ferrite_bead_and_vs_power(self) -> None:
+        """Round 7: DNP exclusion (decoupling/CAN/I2C/USB-C/BOM=No), concave L-polygon keepout, ferrite-bead AVDD, and VS supply pin."""
+        # 1. DNP placeholders MUST NOT falsely pass decoupling, CAN 120Ohm, I2C pull-up, or USB-C CC!
+        u_mcu = ComponentInfo(
+            primitive_id="u1", designator="U1", manufacturer_part="GENERIC_MCU", kind="IC",
+            pads={
+                "1": PadInfo("1", "V33", 0.0, 0.0, 1, "cli_rotated", "VDD"),
+                "2": PadInfo("2", "$1N_AVDD", 0.0, 40.0, 1, "cli_rotated", "AVDD"),  # anonymous net via ferrite bead!
+                "3": PadInfo("3", "I2C_SDA", 0.0, 80.0, 1, "cli_rotated", "SDA"),
+                "4": PadInfo("4", "I2C_SCL", 0.0, 100.0, 1, "cli_rotated", "SCL"),
+                "5": PadInfo("5", "GND", 0.0, 120.0, 1, "cli_rotated", "GND"),
+            },
+        )
+        # 1mm DNP 100nF on V33 (must be excluded!), real 100nF far away at 12mm (472mil) -> EXCEEDS_BASELINE!
+        c_dnp = _cap("C1", "100nF DNP", "V33", "GND", 40.0, 0.0)
+        c_dnp.dnp = True
+        c_real_far = _cap("C2", "100n", "V33", "GND", 472.0, 0.0)
+        # Ferrite bead FB1 isolating $1N_AVDD from V33 + close 2u2 cap on $1N_AVDD
+        fb1 = ComponentInfo(
+            primitive_id="fb1", designator="FB1", value_raw="600R@100MHz", kind="IND",
+            pads={"1": PadInfo("1", "V33", 40.0, 40.0, 1, "cli_rotated"), "2": PadInfo("2", "$1N_AVDD", 80.0, 40.0, 1, "cli_rotated")},
+        )
+        c_avdd = _cap("C3", "2u2", "$1N_AVDD", "GND", 60.0, 40.0)
+        # Analog sensor using VS power pin (like INA219 / TMP75)
+        u_ana = ComponentInfo(
+            primitive_id="u2", designator="U2", manufacturer_part="GENERIC_INA", kind="IC",
+            pads={
+                "1": PadInfo("1", "V33", 200.0, 0.0, 1, "cli_rotated", "VS"),
+                "2": PadInfo("2", "GND", 200.0, 20.0, 1, "cli_rotated", "GND"),
+            },
+        )
+        c_ana = _cap("C4", "104", "V33", "GND", 240.0, 0.0)  # EIA 104 = 100nF at 1.02mm -> WITHIN_BASELINE!
+        # CAN transceiver whose ONLY 120R terminator is DNP!
+        u_can = ComponentInfo(
+            primitive_id="u3", designator="U3", manufacturer_part="GENERIC_CAN", kind="IC",
+            pads={
+                "1": PadInfo("1", "CANH", 300.0, 0.0, 1, "cli_rotated", "CANH"),
+                "2": PadInfo("2", "CANL", 300.0, 20.0, 1, "cli_rotated", "CANL"),
+            },
+        )
+        r_can_dnp = ComponentInfo(
+            primitive_id="rc1", designator="R10", value_raw="120R 空贴", kind="RES", dnp=True,
+            pads={"1": PadInfo("1", "CANH", 320.0, 0.0, 1, "cli_rotated"), "2": PadInfo("2", "CANL", 320.0, 20.0, 1, "cli_rotated")},
+        )
+        # I2C SDA has ONLY a DNP 4K7 pull-up; SCL has a real 4K7/1% pull-up
+        r_sda_dnp = ComponentInfo(
+            primitive_id="ri1", designator="R11", value_raw="4K7(DNP)", kind="RES", dnp=True,
+            pads={"1": PadInfo("1", "I2C_SDA", 30.0, 80.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 50.0, 80.0, 1, "cli_rotated")},
+        )
+        r_scl_ok = ComponentInfo(
+            primitive_id="ri2", designator="R12", value_raw="4K7/1%", kind="RES",
+            pads={"1": PadInfo("1", "I2C_SCL", 30.0, 100.0, 1, "cli_rotated"), "2": PadInfo("2", "V33", 50.0, 100.0, 1, "cli_rotated")},
+        )
+        # USB-C connector where CC1 has DNP 5.1k and CC2 has real 5.1k
+        j_usbc = ComponentInfo(
+            primitive_id="j1", designator="J1", manufacturer_part="TYPE-C", kind="CONN",
+            pads={
+                "A5": PadInfo("A5", "CC1", 400.0, 0.0, 1, "cli_rotated", "CC1"),
+                "B5": PadInfo("B5", "CC2", 400.0, 20.0, 1, "cli_rotated", "CC2"),
+            },
+        )
+        r_cc1_dnp = ComponentInfo(
+            primitive_id="rcc1", designator="R20", value_raw="5.1k NC", kind="RES", dnp=True,
+            pads={"1": PadInfo("1", "CC1", 420.0, 0.0, 1, "cli_rotated"), "2": PadInfo("2", "GND", 440.0, 0.0, 1, "cli_rotated")},
+        )
+        r_cc2_ok = ComponentInfo(
+            primitive_id="rcc2", designator="R21", value_raw="5.1k", kind="RES",
+            pads={"1": PadInfo("1", "CC2", 420.0, 20.0, 1, "cli_rotated"), "2": PadInfo("2", "GND", 440.0, 20.0, 1, "cli_rotated")},
+        )
+
+        # 2. Concave L-shaped keepout polygon:
+        #    (0,0)-(100,0)-(100,20)-(20,20)-(20,100)-(0,100)
+        #    AABB is [0,100]x[0,100], empty notch is (20,20)-(100,100)!
+        l_poly = [(0.0, 0.0), (100.0, 0.0), (100.0, 20.0), (20.0, 20.0), (20.0, 100.0), (0.0, 100.0)]
+        kz_l_clean = KeepoutZone(
+            "KO_L_NOTCH", 1, 0.0, 0.0, 100.0, 100.0, "L-shaped antenna keepout", ["TRACK", "VIA"], polygon_mil=l_poly
+        )
+        # Trace & via strictly inside the empty outer notch (40,40)-(90,90) MUST NOT false-positive!
+        t_notch = TraceSegment("t_notch", "SIG_OK", 1, 40.0, 40.0, 90.0, 90.0, 6.0)
+        v_notch = ViaInfo("v_notch", "SIG_OK", 60.0, 60.0, 12.0, 24.0)
+        # Second L-shaped keepout shifted by +500 on X with a real trace crossing the vertical L-arm!
+        l_poly_hit = [(x + 500.0, y) for x, y in l_poly]
+        kz_l_hit = KeepoutZone(
+            "KO_L_HIT", 1, 500.0, 0.0, 600.0, 100.0, "L-shaped hit keepout", ["TRACK"], polygon_mil=l_poly_hit
+        )
+        t_hit = TraceSegment("t_hit", "BAD_CLK", 1, 490.0, 50.0, 530.0, 50.0, 6.0)
+
+        snap = ProjectSnapshot(
+            "r7_deadspots", "/tmp/r7.json", "json_snapshot",
+            [u_mcu, c_dnp, c_real_far, fb1, c_avdd, u_ana, c_ana, u_can, r_can_dnp, r_sda_dnp, r_scl_ok, j_usbc, r_cc1_dnp, r_cc2_ok],
+            traces=[t_notch, t_hit],
+            vias=[v_notch],
+            keepout_zones=[kz_l_clean, kz_l_hit],
+        )
+        disc = discover_board(snap)
+        ctx = inspect_ic_context(snap, ["U1", "U2", "U3"])
+        by_ic = {ic["designator"]: {t["task_id"]: t for t in ic["discovered_tasks"]} for ic in ctx["ics"]}
+
+        # DNP cap C1 excluded -> U1 VDD must EXCEEDS_BASELINE (only populated C4@6.1mm & C2@12.0mm remain), and C1 listed in excluded_dnp_caps
+        vdd_task = by_ic["U1"]["U1_PIN1_VDD_DECOUPLING"]
+        self.assertEqual(vdd_task["layout_baseline"]["deterministic_layout_flag"], "EXCEEDS_BASELINE")
+        self.assertEqual(len(vdd_task["excluded_dnp_caps"]), 1)
+        self.assertTrue(vdd_task["excluded_dnp_caps"][0].startswith("C1("))
+        self.assertEqual([c["designator"] for c in vdd_task["caps_to_gnd"]], ["C4", "C2"])
+
+        # Ferrite-bead isolated AVDD ($1N_AVDD -> FB1 -> V33) resolved & C3 (2u2) passes baseline
+        avdd_task = by_ic["U1"]["U1_PIN2_AVDD_DECOUPLING"]
+        self.assertEqual(avdd_task["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertEqual(avdd_task["isolated_supply_bead"]["designator"], "FB1")
+        self.assertEqual(avdd_task["isolated_supply_bead"]["source_rail"], "V33")
+
+        # Analog VS power pin discovered with EIA 104 (100nF) passing baseline
+        vs_task = by_ic["U2"]["U2_PIN1_VS_DECOUPLING"]
+        self.assertEqual(vs_task["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertAlmostEqual(vs_task["caps_to_gnd"][0]["cap_uf"], 0.1)
+
+        # CAN DNP 120R excluded -> termination list empty, R10 in excluded_dnp_resistors
+        can_task = by_ic["U3"]["U3_CAN_DIFF_BUS"]
+        self.assertEqual(can_task["termination_resistors_between_pair"], [])
+        self.assertEqual(len(can_task["excluded_dnp_resistors"]), 1)
+        self.assertTrue(can_task["excluded_dnp_resistors"][0].startswith("R10("))
+
+        # I2C SDA DNP 4K7 excluded -> MISSING_PULLUP + excluded_dnp_resistors=["R11(...)"]; SCL 4K7/1% -> VALID_PULLUP
+        i2c_by_id = {c["task_id"]: c for c in disc["i2c_bus_checks"]}
+        self.assertEqual(i2c_by_id["I2C_I2C_SDA_PULLUP"]["deterministic_i2c_flag"], "MISSING_PULLUP")
+        self.assertTrue(i2c_by_id["I2C_I2C_SDA_PULLUP"]["excluded_dnp_resistors"][0].startswith("R11("))
+        self.assertEqual(i2c_by_id["I2C_I2C_SCL_PULLUP"]["deterministic_i2c_flag"], "VALID_PULLUP")
+        self.assertAlmostEqual(i2c_by_id["I2C_I2C_SCL_PULLUP"]["parallel_equiv_pullup_ohm"], 4700.0)
+
+        # USB-C CC1 DNP 5.1k excluded -> NON_5K1_OR_ACTIVE_PD_CC + excluded_dnp_resistors=["R20(...)"]
+        usbc = disc["usb_typec_checks"][0]
+        self.assertEqual(usbc["deterministic_cc_flag"], "NON_5K1_OR_ACTIVE_PD_CC")
+        self.assertEqual(usbc["cc1"]["gnd_resistors"], [])
+        self.assertTrue(usbc["excluded_dnp_resistors"][0].startswith("R20("))
+
+        # Concave L-polygon keepout: empty notch has 0 intrusions, arm crossing has 1 hard intrusion
+        ko_by_id = {k["zone_id"]: k for k in disc["keepout_audits"]}
+        self.assertEqual(ko_by_id["KO_L_NOTCH"]["geometry"], "polygon")
+        self.assertFalse(ko_by_id["KO_L_NOTCH"]["has_hard_intrusion"])
+        self.assertEqual(len(ko_by_id["KO_L_NOTCH"]["intruding_lines"]), 0)
+        self.assertEqual(len(ko_by_id["KO_L_NOTCH"]["intruding_vias"]), 0)
+        self.assertEqual(ko_by_id["KO_L_HIT"]["geometry"], "polygon")
+        self.assertTrue(ko_by_id["KO_L_HIT"]["has_hard_intrusion"])
+        self.assertEqual(len(ko_by_id["KO_L_HIT"]["intruding_lines"]), 1)
+
+        # 3. Verify .eprj3 parser detects Add into BOM=No and polygon REGION vertices
+        with tempfile.TemporaryDirectory() as td:
+            eprj_dir = Path(td) / "r7_bom_poly"
+            (eprj_dir / "pcb").mkdir(parents=True)
+            eprj_p = eprj_dir / "board.eprj3"
+            eprj_p.write_text("{}", encoding="utf-8")
+            stream = "\n".join([
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p1"}|',
+                '{"type":"COMPONENT","ticket":2,"id":"c1"}||{"x":0,"y":0,"layerId":1,"rotation":0}|',
+                '{"type":"ATTR","ticket":3}||{"parentId":"c1","key":"Designator","value":"C99"}|',
+                '{"type":"ATTR","ticket":4}||{"parentId":"c1","key":"Value","value":"100nF"}|',
+                '{"type":"ATTR","ticket":5}||{"parentId":"c1","key":"Add into BOM","value":"No"}|',
+                '{"type":"REGION","ticket":6,"id":"rg1"}||{"layerId":1,"ruleType":"KEEPOUT","prohibitType":["TRACK"],"path":[0,0,"L",100,0,100,20,20,20,20,100,0,100]}|',
+            ])
+            (eprj_dir / "pcb" / "PCB1.epcb2").write_text(stream, encoding="utf-8")
+            parsed = parse_eprj3_offline(eprj_p)
+            self.assertTrue(parsed.components[0].dnp)
+            self.assertEqual(len(parsed.keepout_zones), 1)
+            self.assertEqual(len(parsed.keepout_zones[0].polygon_mil or []), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

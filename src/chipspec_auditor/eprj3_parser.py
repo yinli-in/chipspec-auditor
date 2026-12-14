@@ -16,6 +16,7 @@ from .models import (
     TraceSegment,
     ViaInfo,
 )
+from .value_parser import is_dnp_text
 
 
 def _safe_float(val: Any, default: float = 0.0) -> tuple[float, bool]:
@@ -329,6 +330,57 @@ def _bbox_from_path(path_obj: Any) -> tuple[float, float, float, float] | None:
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _polygon_from_path(path_obj: Any) -> list[tuple[float, float]] | None:
+    """Extract ordered polygon vertices [(x, y), ...] from an EasyEDA polyline path (e.g. [x0, y0, 'L', x1, y1, ...])."""
+    if not isinstance(path_obj, list) or not path_obj:
+        return None
+    sub = path_obj[0] if isinstance(path_obj[0], list) else path_obj
+    if not isinstance(sub, list) or not sub:
+        return None
+    if sub[0] in ("R", "CIRCLE"):
+        return None
+    pts: list[tuple[float, float]] = []
+    i = 0
+    while i < len(sub):
+        item = sub[i]
+        if isinstance(item, str):
+            if item == "ARC" and i + 3 < len(sub):
+                if isinstance(sub[i + 2], (int, float)) and isinstance(sub[i + 3], (int, float)):
+                    pts.append((float(sub[i + 2]), float(sub[i + 3])))
+                i += 4
+                continue
+            i += 1
+            continue
+        if i + 1 < len(sub) and isinstance(item, (int, float)) and isinstance(sub[i + 1], (int, float)):
+            pts.append((float(item), float(sub[i + 1])))
+            i += 2
+        else:
+            i += 1
+    # Remove duplicate consecutive vertices or duplicate closing vertex
+    cleaned: list[tuple[float, float]] = []
+    for pt in pts:
+        if not cleaned or (abs(pt[0] - cleaned[-1][0]) > 1e-6 or abs(pt[1] - cleaned[-1][1]) > 1e-6):
+            cleaned.append(pt)
+    if len(cleaned) >= 2 and abs(cleaned[0][0] - cleaned[-1][0]) <= 1e-6 and abs(cleaned[0][1] - cleaned[-1][1]) <= 1e-6:
+        cleaned.pop()
+    return cleaned if len(cleaned) >= 3 else None
+
+
+def _detect_dnp_flag(attrs: dict[str, str], dev_attrs: dict[str, Any], value_raw: str | None) -> bool:
+    """Detect DNP / NC / NM / 空贴 / Add into BOM=No placeholder components."""
+    for key in ("Add into BOM", "Add into bom", "Mount", "Populate", "SMT"):
+        val = str(attrs.get(key) or dev_attrs.get(key) or "").strip().lower()
+        if val in ("no", "false", "0", "dnp", "nc"):
+            return True
+    for key in ("DNP", "DNI", "Not Mounted"):
+        val = str(attrs.get(key) or dev_attrs.get(key) or "").strip().lower()
+        if val in ("yes", "true", "1", "dnp"):
+            return True
+    if is_dnp_text(value_raw) or is_dnp_text(attrs.get("Name")) or is_dnp_text(attrs.get("Comment")):
+        return True
+    return False
+
+
 def load_json_snapshot(json_path: str | Path) -> ProjectSnapshot:
     """Load a portable JSON board snapshot (used for offline benchmarks, examples, and unit tests)."""
     p = Path(json_path).resolve()
@@ -358,11 +410,12 @@ def load_json_snapshot(json_path: str | Path) -> ProjectSnapshot:
                 lcsc_part=c.get("lcsc_part"),
                 manufacturer_part=c.get("manufacturer_part"),
                 footprint_name=c.get("footprint"),
-                value_raw=c.get("value"),
+                value_raw=str(c["value"]) if c.get("value") is not None else None,
                 datasheet_url=c.get("datasheet_url"),
                 pdf_id=c.get("pdf_id") or c.get("manufacturer_part") or c.get("lcsc_part"),
                 layer=int(c.get("layer", 1) or 1),
                 pads=pads,
+                dnp=bool(c.get("dnp")) or is_dnp_text(str(c["value"]) if c.get("value") is not None else None),
             )
         )
     for ln in raw.get("lines", []):
@@ -412,6 +465,7 @@ def load_json_snapshot(json_path: str | Path) -> ProjectSnapshot:
                 y2_mil=float(kz["y2_mil"]),
                 description=str(kz.get("description", "")),
                 prohibit_types=list(kz.get("prohibit_types", ["COPPER", "TRACE", "VIA"])),
+                polygon_mil=[(float(pt[0]), float(pt[1])) for pt in kz["polygon_mil"]] if kz.get("polygon_mil") else None,
             )
         )
     return snap
@@ -632,6 +686,7 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                     ):
                         circ_center = (float(raw_path[0][1]), float(raw_path[0][2]))
                         circ_radius = abs(float(raw_path[0][3]))
+                    poly_pts = None if circ_center is not None else _polygon_from_path(raw_path)
                     snapshot.keepout_zones.append(
                         KeepoutZone(
                             zone_id=zone_id,
@@ -644,6 +699,7 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                             prohibit_types=[str(x) for x in prohibit],
                             circle_center_mil=circ_center,
                             circle_radius_mil=circ_radius,
+                            polygon_mil=poly_pts,
                         )
                     )
 
@@ -720,6 +776,8 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
         )
         pdf_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", mfr or lcsc_c or des) if kind == "IC" else None
 
+        val_raw = _extract_value_raw(dev_attrs, attrs)
+        is_dnp = _detect_dnp_flag(attrs, dev_attrs, val_raw)
         snapshot.components.append(
             ComponentInfo(
                 primitive_id=cid,
@@ -728,7 +786,7 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 lcsc_part=lcsc_c,
                 manufacturer_part=mfr,
                 footprint_name=fp_title,
-                value_raw=_extract_value_raw(dev_attrs, attrs),
+                value_raw=val_raw,
                 datasheet_url=dev_attrs.get("Datasheet") or None,
                 pdf_id=pdf_id,
                 x_mil=cx,
@@ -736,6 +794,7 @@ def parse_eprj3_offline(project_path: str | Path) -> ProjectSnapshot:
                 rotation_deg=angle,
                 layer=layer_id,
                 pads=c_pads,
+                dnp=is_dnp,
             )
         )
 

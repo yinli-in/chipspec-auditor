@@ -15,6 +15,7 @@ from .eprj3_parser import parse_eprj3_offline
 from .keepout import diff_audit_reports, inspect_region_keepout
 from .pdf_tools import fetch_datasheet_pdf, read_pdf_pages, search_pdf_pages
 from .report_hydrator import hydrate_audit_report, hydrate_report_file
+from .report_renderer import render_audit_report_file, render_html_report, render_markdown_report
 
 
 def _baselines_from_args(args: dict[str, Any]) -> EngineeringBaselines:
@@ -44,9 +45,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "discover_board",
         "description": (
             "Zero-hardcoding whole-board discovery for an .eprj3 folder, .epro2 archive, or .json board snapshot. "
-            "Returns every IC with auto-discovered audit task IDs (power decoupling, internal regulator caps, "
-            "reset/enable/boot, SPI Flash /WP /HOLD /CS, USB D+/D-, CAN/RS485 multi-hop termination, crystal pairs), "
-            "board-level USB-C CC1/CC2 and I2C pull-up checks, keepout zone audits, and engineering layout baselines."
+            "Returns every IC with auto-discovered audit task IDs (power decoupling with DNP exclusion & ferrite-bead "
+            "analog supply tracing, internal regulator caps, reset/enable/boot, SPI Flash /WP /HOLD /CS, USB D+/D-, "
+            "CAN/RS485 multi-hop termination, crystal pairs), board-level USB-C CC1/CC2 and I2C pull-up checks, "
+            "exact circular/polygon/rectangular keepout zone audits, and engineering layout baselines."
         ),
         "inputSchema": {
             "type": "object",
@@ -232,6 +234,26 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "required": [],
         },
     },
+    {
+        "name": "render_audit_report",
+        "description": (
+            "Zero-dependency offline renderer that converts a hydrated 3-column audit report JSON "
+            "(and optional before/after millimeter diff JSON) into a single-file interactive HTML "
+            "or GitHub-Flavored Markdown report with color-coded status badges."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to hydrated audit report JSON (mutually exclusive with report_payload)."},
+                "report_payload": {"type": "object", "description": "Inline hydrated audit report JSON object (mutually exclusive with report_path)."},
+                "out_path": {"type": "string", "description": "Optional output file path (.html or .md); when omitted, returns rendered content inline."},
+                "format": {"type": "string", "enum": ["html", "markdown"], "default": "html", "description": "Output format: 'html' or 'markdown'."},
+                "diff_path": {"type": "string", "description": "Optional path to diff_audit_snapshots JSON to embed a before/after verification block."},
+                "diff_summary": {"type": "object", "description": "Optional inline diff_audit_snapshots JSON object."},
+            },
+            "required": [],
+        },
+    },
 ]
 
 TOOL_SPECS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in TOOL_SPECS}
@@ -333,6 +355,61 @@ def _handle_diff_audit_reports(args: dict[str, Any]) -> dict[str, Any]:
     return diff_audit_reports(before, after)
 
 
+def _handle_render_audit_report(args: dict[str, Any]) -> dict[str, Any]:
+    fmt = str(args.get("format") or "html").strip().lower()
+    if fmt == "md":
+        fmt = "markdown"
+    if fmt not in ("html", "markdown"):
+        return {"ok": False, "error": f"Unsupported format '{fmt}'; expected 'html' or 'markdown'."}
+
+    if args.get("report_path") and args.get("out_path") and not isinstance(args.get("diff_summary"), dict):
+        return render_audit_report_file(
+            args["report_path"],
+            args["out_path"],
+            fmt=fmt,
+            diff_path=args.get("diff_path"),
+        )
+
+    payload = args.get("report_payload")
+    if payload is None and args.get("report_path"):
+        rp = Path(args["report_path"])
+        if not rp.exists():
+            return {"ok": False, "error": f"Report file not found: {rp}"}
+        payload = json.loads(rp.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Provide either 'report_path' or 'report_payload'."}
+
+    diff_data = args.get("diff_summary")
+    if diff_data is None and args.get("diff_path"):
+        dp = Path(args["diff_path"])
+        if not dp.exists():
+            return {"ok": False, "error": f"Diff file not found: {dp}"}
+        diff_data = json.loads(dp.read_text(encoding="utf-8-sig"))
+
+    rendered = render_markdown_report(payload, diff_data) if fmt == "markdown" else render_html_report(payload, diff_data)
+    findings = payload.get("findings") or (payload.get("report") or {}).get("findings") or []
+    if args.get("out_path"):
+        op = Path(args["out_path"])
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(rendered, encoding="utf-8")
+        return {
+            "ok": True,
+            "format": fmt,
+            "output_path": str(op.resolve()).replace("\\", "/"),
+            "bytes_written": len(rendered.encode("utf-8")),
+            "finding_count": len(findings),
+            "has_diff_section": diff_data is not None,
+        }
+    return {
+        "ok": True,
+        "format": fmt,
+        "bytes_rendered": len(rendered.encode("utf-8")),
+        "finding_count": len(findings),
+        "has_diff_section": diff_data is not None,
+        "content": rendered,
+    }
+
+
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "discover_board": _handle_discover_board,
     "inspect_ic_context": _handle_inspect_ic_context,
@@ -344,6 +421,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "highlight_and_focus_finding": _handle_highlight_and_focus_finding,
     "diff_audit_snapshots": _handle_diff_audit_snapshots,
     "diff_audit_reports": _handle_diff_audit_reports,
+    "render_audit_report": _handle_render_audit_report,
 }
 
 

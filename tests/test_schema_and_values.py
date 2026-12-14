@@ -3,6 +3,7 @@ from pathlib import Path
 
 from chipspec_auditor.schema_validator import load_chipspecs, validate_chipspec_dict
 from chipspec_auditor.value_parser import (
+    is_dnp_text,
     is_gnd_net,
     parse_capacitance_uf,
     parse_resistance_ohm,
@@ -44,6 +45,36 @@ class TestSchemaAndValues(unittest.TestCase):
         self.assertTrue(is_gnd_net("GND"))
         self.assertTrue(is_gnd_net("PGND"))
         self.assertFalse(is_gnd_net("+3V3"))
+
+    def test_round7_european_suffix_milliohm_eia_and_dnp_parsers(self) -> None:
+        """Round 7: European notation, no-F/suffix caps, milliohm vs Megaohm, EIA cap codes, and DNP markers."""
+        # Capacitors: European, no-F, rich JLCEDA suffix, EIA 3-digit
+        self.assertAlmostEqual(parse_capacitance_uf("2u2"), 2.2)
+        self.assertAlmostEqual(parse_capacitance_uf("4n7"), 0.0047)
+        self.assertAlmostEqual(parse_capacitance_uf("2p2"), 2.2e-6)
+        self.assertAlmostEqual(parse_capacitance_uf("100n"), 0.1)
+        self.assertAlmostEqual(parse_capacitance_uf("10μF/16V/X7R/0603"), 10.0)
+        self.assertAlmostEqual(parse_capacitance_uf("104"), 0.1)
+        self.assertAlmostEqual(parse_capacitance_uf("105"), 1.0)
+        self.assertAlmostEqual(parse_capacitance_uf("472"), 0.0047)
+        self.assertIsNone(parse_capacitance_uf("100"))  # ambiguous bare number
+
+        # Resistors: 0R, European w/ tolerance, shunt milliohm vs Megaohm
+        self.assertAlmostEqual(parse_resistance_ohm("0R"), 0.0)
+        self.assertAlmostEqual(parse_resistance_ohm("0Ω"), 0.0)
+        self.assertAlmostEqual(parse_resistance_ohm("4K7/1%"), 4700.0)
+        self.assertAlmostEqual(parse_resistance_ohm("5R1"), 5.1)
+        self.assertAlmostEqual(parse_resistance_ohm("0.10R 1%"), 0.1)
+        self.assertAlmostEqual(parse_resistance_ohm("10mΩ"), 0.01)
+        self.assertAlmostEqual(parse_resistance_ohm("10MΩ"), 10e6)
+        self.assertAlmostEqual(parse_resistance_ohm("10kΩ ±1%"), 10000.0)
+        self.assertIsNone(parse_resistance_ohm("120"))  # bare number without unit must not guess
+
+        # DNP markers (English + Chinese)
+        for txt in ("100nF DNP", "120R(NC)", "10k_NM", "Do Not Populate", "空贴 100nF", "120Ω 不焊", "10uF 预留不焊"):
+            self.assertTrue(is_dnp_text(txt), msg=f"Should detect DNP: {txt}")
+        for txt in ("100nF", "120R 1%", "STM32F103C8T6", "ENC28J60", "CON1"):
+            self.assertFalse(is_dnp_text(txt), msg=f"False positive DNP: {txt}")
 
 
 if __name__ == "__main__":

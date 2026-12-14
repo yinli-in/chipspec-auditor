@@ -137,6 +137,12 @@ def main(argv: list[str] | None = None) -> int:
     p_dr.add_argument("--before", required=True)
     p_dr.add_argument("--after", required=True)
 
+    p_rr = sub.add_parser("render-report", help="Render a hydrated 3-column audit report into offline HTML or Markdown")
+    p_rr.add_argument("--report", required=True, help="Path to hydrated audit report JSON")
+    p_rr.add_argument("--out", required=True, help="Output file path (.html or .md)")
+    p_rr.add_argument("--format", choices=["html", "markdown", "md"], default=None, help="Output format (auto-detected from --out extension if omitted)")
+    p_rr.add_argument("--diff", default=None, help="Optional path to diff-snapshots JSON to embed a before/after verification block")
+
     sub.add_parser("list-tools", help="Print unified JSON Schemas shared by MCP Server, CLI, and eval_runner")
     sub.add_parser("mcp-serve", help="Start zero-dependency JSON-RPC 2.0 MCP Server over stdio")
 
@@ -251,6 +257,20 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_json(dispatch_tool("diff_audit_reports", {
             "before_path": args.before,
             "after_path": args.after,
+        }))
+
+    if args.cmd == "render-report":
+        fmt = args.format
+        if not fmt:
+            ext = Path(args.out).suffix.lower()
+            fmt = "markdown" if ext in (".md", ".markdown") else "html"
+        elif fmt == "md":
+            fmt = "markdown"
+        return _emit_json(dispatch_tool("render_audit_report", {
+            "report_path": args.report,
+            "out_path": args.out,
+            "format": fmt,
+            "diff_path": args.diff,
         }))
 
     if args.cmd == "validate-specs":

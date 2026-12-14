@@ -80,7 +80,9 @@ description: >-
 - 调用校验与回填门禁：
   - **MCP**: `hydrate_audit_report(draft_path, pdf_dir, out_path)`
   - **CLI**: `PYTHONPATH=src python -m chipspec_auditor hydrate --draft "<draft.json>" --pdf-dir "<pdf_dir>" --out "<final.json>"`
-- 确认 `validation_passed == true`、`failed == 0`、`schema_errors == []`、`honesty_errors == []` 后再输出最终报告。
+- 确认 `validation_passed == true`、`failed == 0`、`schema_errors == []`、`honesty_errors == []` 后，可一键渲染单文件离线可视化报告供工程师/评委直接打开查看：
+  - **MCP**: `render_audit_report(report_path="<final.json>", out_path="<report.html>", format="html", diff_path="<diff.json>")`
+  - **CLI**: `PYTHONPATH=src python -m chipspec_auditor render-report --report "<final.json>" --out "<report.html>" [--diff "<diff.json>"]`（扩展名为 `.md` 时自动输出 Markdown）。
 
 ### 第 5 步：EDA 画布高亮定位 → 改后毫米级复检闭环
 - **高亮定位**（无损视图操作，可直接执行）：
