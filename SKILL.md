@@ -2,19 +2,21 @@
 name: chipspec-auditor
 description: >-
   Datasheet-evidence-chain schematic and PCB layout auditor for JLCEDA Pro /
-  EasyEDA Pro (.eprj3 and portable JSON snapshots). Provides unified MCP Server
-  and CLI tools for zero-hardcoding whole-board discovery, batched multi-IC
-  topology and capacitor-distance measurement, physical keepout scanning,
-  verbatim PDF quote backfilling, live EDA canvas highlighting, and
-  millimeter-level before/after fix verification. Trigger when the user asks to
-  audit a PCB/schematic against chip datasheets, check decoupling/reset/enable/
-  open-collector/keepout rules in EasyEDA, highlight failing nets, or verify
-  post-fix layout changes.
+  EasyEDA Pro (.eprj3, native .epro2 archives, and portable JSON snapshots).
+  Provides 11 unified MCP Server and CLI tools for zero-hardcoding whole-board
+  discovery (power/DNP/charge-pump/USB-C/I2C/UART/CAN/RS485/SPI/crystal),
+  batched multi-IC topology and capacitor-distance measurement, exact circular
+  and concave-polygon physical keepout scanning, anti-cheat verbatim PDF quote
+  backfilling, offline HTML/Markdown 3-column report rendering, live EDA canvas
+  highlighting, and millimeter-level before/after fix verification. Trigger when
+  the user asks to audit a PCB/schematic against chip datasheets, check
+  decoupling/reset/enable/open-collector/keepout/UART/crystal rules in EasyEDA,
+  highlight failing nets, or verify post-fix layout changes.
 ---
 
 # ChipSpec-Auditor Skill
 
-本技能指导 AI Agent 通过**同一套确定性工具箱**（支持 **MCP Server** 或 **CLI** 双形态，零额外 API Key），对嘉立创EDA专业版（`lceda-pro` / `.eprj3`）工程执行**原厂手册证据链驱动的原理图 + PCB 物理布局盲审**，并在画布中高亮定位、复检闭环。
+- 本技能指导 AI Agent 通过**同一套确定性工具箱**（11 个统一工具，支持 **MCP Server** 或 **CLI** 双形态，零额外 API Key），对嘉立创EDA专业版（`lceda-pro` / `.eprj3` / `.epro2`）工程执行**原厂手册证据链驱动的原理图 + PCB 物理布局盲审**，生成离线三栏可视化 HTML/Markdown 报告，并在画布中高亮定位、复检闭环。
 
 ## 必须死守的 4 条工程铁律
 

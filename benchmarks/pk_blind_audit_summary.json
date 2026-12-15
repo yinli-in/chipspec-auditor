@@ -212,6 +212,23 @@
       "b43_combined_verbatim_backfill_under_anti_cheat": "45/45 (100%, 0 false rejections, 0 schema/honesty errors)",
       "clean_venv_wheel_install_no_pythonpath": "PASS (53/53 unit tests in 3.62s + validate-specs + list-tools=11 + render-report)",
       "notes": "Round 9 exposed and fixed SSRF/file:// read, PDF path traversal, .epro2 Zip Bomb, 2000-nested RecursionError, hydrator anti-cheat loopholes (1-char anchor, bool/float page, duplicate task_id, 0.5cm/200mil variants), live lceda-pro nonexistent-net false highlighted=true & error-path session leak, and added universal charge-pump flying-cap (C1P/C1N, C2P/C2N) + VP/VN storage-cap discovery for RS-232/gate-driver/bias-pump ICs."
+    },
+    {
+      "board": "Round 10 Finale: dreamnotenough/wish2board cases/Q (STM32F103C8T6 + 8MHz passive crystal Y1 + AMS1117-3.3, 18 parts, 11 tasks) + B23 + esp32-weather-station UART check + Live lceda-pro 4.1.128 Rehearsal",
+      "date": "2026-12-15",
+      "hardware_blindspots_closed": {
+        "uart_tx_tx_rx_rx_cross_link": "PASS (penetrates <=1kOhm series damping R, excludes CAN/ETH/SPI, 0 FP on esp32-weather-station 2x NORMAL_CROSS_LINK, wired into diff_audit_snapshots)",
+        "passive_crystal_load_caps": "PASS (detects BALANCED / ASYMMETRIC_MISSING_ONE_SIDE / VALUE_MISMATCH / OVERSIZED>=1nF / MISSING_BOTH + DNP exclusion)",
+        "shared_rail_decoupling_isolation": "PASS (U1 1.0mm cap never falsely clears U2 7.0mm on same rail)"
+      },
+      "wish2board_q_dual_vendor_e2e": {
+        "gemini_flash": {"cli_calls": 14, "verified_quotes": "9/9", "failed_quotes": 0, "status_counts": {"FAIL": 7, "PASS": 2, "NOT_IN_DATASHEET": 2}, "rendered_html_bytes": 24258, "rendered_md_bytes": 8707},
+        "openai_codex_cli": {"cli_calls": 17, "verified_quotes": "11/11", "failed_quotes": 0, "status_counts": {"FAIL": 8, "UNKNOWN": 2, "NOT_IN_DATASHEET": 1}, "rendered_html_bytes": 21257, "rendered_md_bytes": 7959}
+      },
+      "wish2board_q_cross_vendor_fail_jaccard": 0.875,
+      "wish2board_q_combined_verbatim_backfill": "20/20 (100%, 0 failed, 0 schema/honesty errors)",
+      "readme_all_8_commands_clean_wheel_venv": "PASS (0 PYTHONPATH, 8/8 commands incl. hydrate auto-mkdir & render-report HTML/MD + 54/54 unit tests in 4.31s)",
+      "live_lceda_pro_4_1_128_6step_rehearsal": "PASS (17.03s total: discover+inspect -> hydrate -> HTML -> live highlight OSC_IN -> diff-snapshots cleared=True -> diff HTML -> 0 alive sessions)"
     }
   ]
 }

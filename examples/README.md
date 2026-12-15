@@ -15,11 +15,12 @@
 > PowerShell 先执行 `$env:PYTHONPATH="src"`，Bash/Linux/macOS 先执行 `export PYTHONPATH=src`。
 
 ```bash
-# 样例 1：整板盲扫 + 多 IC 打包查证 + 三栏报告原文代码回填校验 + 改后毫米级复检
+# 样例 1：整板盲扫 + 多 IC 打包查证 + 三栏报告原文代码回填校验 + 改后毫米级复检 + 离线 HTML 渲染
 python -m chipspec_auditor discover --project examples/case1_power_ldo_faults/before_faults.json
 python -m chipspec_auditor inspect-ic --project examples/case1_power_ldo_faults/before_faults.json --designators U1,U9 --pdf-dir examples/sample_pdfs
-python -m chipspec_auditor hydrate --draft examples/case1_power_ldo_faults/sample_draft_report.json --pdf-dir examples/sample_pdfs
-python -m chipspec_auditor diff-snapshots --before examples/case1_power_ldo_faults/before_faults.json --after examples/case1_power_ldo_faults/after_fixed.json
+python -m chipspec_auditor hydrate --draft examples/case1_power_ldo_faults/sample_draft_report.json --pdf-dir examples/sample_pdfs --out demo_out/case1_hydrated.json
+python -m chipspec_auditor diff-snapshots --before examples/case1_power_ldo_faults/before_faults.json --after examples/case1_power_ldo_faults/after_fixed.json > demo_out/case1_diff.json
+python -m chipspec_auditor render-report --report demo_out/case1_hydrated.json --diff demo_out/case1_diff.json --out demo_out/case1_report.html
 
 # 样例 2：验证 U6/U7 同型号 pdf_id 自动去重、2-hop 灌电流 LED 子图与补上拉后拓扑变化
 python -m chipspec_auditor inspect-ic --project examples/case2_comparator_2hop_traps/before_faults.json --designators U6,U7 --pdf-dir examples/sample_pdfs

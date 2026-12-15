@@ -698,6 +698,141 @@ def discover_i2c_bus_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
     return checks
 
 
+_UART_EXCLUDE_RE = re.compile(
+    r"(?:CAN[_-]?[TR]X|ETH|RMII|MII|RGMII|MDIO|SWO|JTAG|USB|LVDS|PCIE|SATA|HDMI|DP_|"
+    r"[TR]X[PN\+\-]$|[TR]X_[PN]$|SDO|SDI|MOSI|MISO|BLE|RF|ANT)",
+    re.I,
+)
+_UART_TX_TOKEN_RE = re.compile(r"^(?:U?S?ART\d*_)?(?:TXD?\d*|UTX\d*|SOUT\d*|TXO\d*)$", re.I)
+_UART_RX_TOKEN_RE = re.compile(r"^(?:U?S?ART\d*_)?(?:RXD?\d*|URX\d*|SIN\d*|RXI\d*)$", re.I)
+
+
+def _classify_uart_pin_role(symbol_name: str, net_name: str) -> str | None:
+    """
+    Generic zero-hardcoding UART pin role classifier ('TX' | 'RX' | None).
+    Handles compound MCU pin labels like 'PA9/USART1_TX' and simple transceiver labels like 'TXD'/'RXD',
+    while strictly excluding CAN_TX, ETH_TX, differential TXP/TXN, and SPI pins.
+    """
+    raw = _clean_pin_name(symbol_name or "")
+    if not raw or _UART_EXCLUDE_RE.search(raw):
+        return None
+    if net_name and _UART_EXCLUDE_RE.search(net_name):
+        return None
+    # Split slash/paren compound labels (e.g. 'PA9(USART1_TX)' or 'GPIO1/U0TXD')
+    tokens = [t.strip() for t in re.split(r"[/,\s()]+", raw) if t.strip()]
+    for tok in tokens:
+        if _UART_EXCLUDE_RE.search(tok):
+            continue
+        # Only match explicit UART TX/RX tokens (for bare 'TX'/'RX', require symbol isn't generic GPIO)
+        if _UART_TX_TOKEN_RE.match(tok) or re.match(r"^U\d+TXD?$", tok, re.I):
+            return "TX"
+        if _UART_RX_TOKEN_RE.match(tok) or re.match(r"^U\d+RXD?$", tok, re.I):
+            return "RX"
+    return None
+
+
+def discover_uart_link_checks(snapshot: ProjectSnapshot) -> list[dict[str, Any]]:
+    """
+    Zero-hardcoding board-level UART TX-TX / RX-RX cross-link audit:
+    - Traces IC-to-IC UART nets directly and across optional 2-pin non-DNP series damping resistors (<=1kOhm).
+    - Reports NORMAL_CROSS_LINK (TX<->RX), SUSPECT_TX_TO_TX_CONFLICT (TX<->TX with no RX),
+      or SUSPECT_RX_TO_RX_CONFLICT (RX<->RX with no TX).
+    - Explicitly advises AI to verify pin direction in both datasheets (guards against DTE/DCE naming conventions).
+    """
+    net_idx = _get_net_index(snapshot)
+    res_by_net = net_idx["res_by_net"]
+
+    # Map each UART IC endpoint: (net, designator, pin, symbol, role)
+    uart_endpoints: dict[str, list[dict[str, str]]] = {}
+    for c in snapshot.components:
+        if c.kind != "IC" or c.dnp:
+            continue
+        for pnum, pad in c.pads.items():
+            net = pad.net.strip()
+            if not net or is_gnd_net(net) or _is_power_rail_net(net):
+                continue
+            role = _classify_uart_pin_role(pad.symbol_name or "", net)
+            if role:
+                uart_endpoints.setdefault(net, []).append({
+                    "designator": c.designator,
+                    "part": c.manufacturer_part or c.lcsc_part or "",
+                    "pin": pnum,
+                    "symbol": pad.symbol_name or pnum,
+                    "net": net,
+                    "role": role,
+                })
+
+    if not uart_endpoints:
+        return []
+
+    # Group connected UART nets across optional 2-pin series damping resistors (<=1kOhm, non-DNP)
+    visited_nets: set[str] = set()
+    checks: list[dict[str, Any]] = []
+
+    for start_net in sorted(uart_endpoints):
+        if start_net in visited_nets:
+            continue
+        comp_nets: set[str] = {start_net}
+        series_res: list[str] = []
+        queue = [start_net]
+        while queue:
+            cur = queue.pop(0)
+            for r in res_by_net.get(cur, ()):
+                if r.dnp or len(r.pads) != 2:
+                    continue
+                ohm = parse_resistance_ohm(r.value_raw)
+                if ohm is None or ohm > 1000.0:
+                    continue
+                p_vals = list(r.pads.values())
+                other = p_vals[1].net if p_vals[0].net == cur else (p_vals[0].net if p_vals[1].net == cur else "")
+                if other and other not in comp_nets and not is_gnd_net(other) and not _is_power_rail_net(other):
+                    if other in uart_endpoints:
+                        comp_nets.add(other)
+                        series_res.append(f"{r.designator}({r.value_raw})")
+                        queue.append(other)
+        visited_nets.update(comp_nets)
+
+        endpoints: list[dict[str, str]] = []
+        for n in sorted(comp_nets):
+            endpoints.extend(uart_endpoints.get(n, []))
+        distinct_ics = {ep["designator"] for ep in endpoints}
+        if len(distinct_ics) < 2:
+            continue
+
+        roles = {ep["role"] for ep in endpoints}
+        if roles == {"TX", "RX"}:
+            flag = "NORMAL_CROSS_LINK"
+            note = "UART TX and RX pins are properly cross-connected between ICs."
+        elif roles == {"TX"}:
+            flag = "SUSPECT_TX_TO_TX_CONFLICT"
+            note = (
+                "Multiple IC TX-labeled pins are connected together with NO RX pin on this link. "
+                "Verify pin I/O direction in both datasheets (some DTE/DCE chips name input pins TX; "
+                "if both are outputs, this is a fatal TX-to-TX conflict)."
+            )
+        else:
+            flag = "SUSPECT_RX_TO_RX_CONFLICT"
+            note = (
+                "Multiple IC RX-labeled pins are connected together with NO TX pin on this link. "
+                "Verify pin I/O direction in both datasheets (if both are inputs, neither side drives the line)."
+            )
+
+        primary_net = sorted(comp_nets)[0]
+        safe_net = re.sub(r"[^A-Za-z0-9_]+", "_", primary_net).strip("_") or "NET"
+        entry: dict[str, Any] = {
+            "task_id": f"UART_{safe_net}_LINK",
+            "category": "uart_cross_link",
+            "nets": sorted(comp_nets),
+            "endpoints": endpoints,
+            "deterministic_uart_flag": flag,
+            "baseline_note": note,
+        }
+        if series_res:
+            entry["series_resistors"] = sorted(set(series_res))
+        checks.append(entry)
+    return checks
+
+
 def evaluate_power_cap_baseline(caps: list[dict[str, Any]], b: EngineeringBaselines) -> dict[str, Any]:
     """
     Parallel-cap-safe deterministic engineering layout baseline (explicitly separated from datasheet text!).
@@ -891,8 +1026,41 @@ def discover_ic_tasks(
                 ]
                 caps_in = find_caps_to_gnd(snapshot, n_in, pad_in.x_mil, pad_in.y_mil, extra_gnd_nets=ic_gnd_nets)
                 caps_out = find_caps_to_gnd(snapshot, n_out, pad_out.x_mil, pad_out.y_mil, extra_gnd_nets=ic_gnd_nets)
+                dnp_in = find_caps_to_gnd(snapshot, n_in, pad_in.x_mil, pad_in.y_mil, extra_gnd_nets=ic_gnd_nets, only_dnp=True)
+                dnp_out = find_caps_to_gnd(snapshot, n_out, pad_out.x_mil, pad_out.y_mil, extra_gnd_nets=ic_gnd_nets, only_dnp=True)
                 fb_res = _find_resistors_between_nets(snapshot, n_in, n_out)
-                tasks.append({
+
+                xtal_flag = "NO_PASSIVE_CRYSTAL_DETECTED"
+                xtal_note = "No 2-pin/4-pin passive crystal component matched across both oscillator nets."
+                if xtals:
+                    all_caps = caps_in + caps_out
+                    oversized = [c for c in all_caps if c.get("cap_uf") is not None and c["cap_uf"] >= 0.001]
+                    if oversized:
+                        xtal_flag = "XTAL_LOAD_CAP_OVERSIZED"
+                        xtal_note = (
+                            f"Engineering crystal check: load cap {oversized[0]['designator']} ({oversized[0]['value']}) "
+                            f"is >= 1nF (typical passive crystal load caps are 5pF-33pF); oscillator will likely fail to start."
+                        )
+                    elif not caps_in and not caps_out:
+                        xtal_flag = "XTAL_LOAD_CAP_MISSING_BOTH"
+                        xtal_note = "Passive crystal detected with NO populated load capacitors to GND on either pin."
+                    elif bool(caps_in) != bool(caps_out):
+                        xtal_flag = "XTAL_LOAD_CAP_ASYMMETRIC_MISSING_ONE_SIDE"
+                        xtal_note = "Passive crystal has a load capacitor on only ONE side; the opposite oscillator pin is missing its load cap."
+                    else:
+                        c_in_uf = caps_in[0].get("cap_uf")
+                        c_out_uf = caps_out[0].get("cap_uf")
+                        if c_in_uf and c_out_uf and max(c_in_uf, c_out_uf) > min(c_in_uf, c_out_uf) * 1.25:
+                            xtal_flag = "XTAL_LOAD_CAP_VALUE_MISMATCH"
+                            xtal_note = (
+                                f"Asymmetric crystal load capacitor values: IN={caps_in[0]['value']} vs OUT={caps_out[0]['value']} "
+                                "(>25% mismatch)."
+                            )
+                        else:
+                            xtal_flag = "XTAL_LOAD_CAPS_BALANCED"
+                            xtal_note = "Both crystal pins have symmetric <1nF load capacitors to GND."
+
+                xtal_entry: dict[str, Any] = {
                     "task_id": f"{ic.designator}_{label}_XTAL_OSC",
                     "category": "crystal_oscillator",
                     "pin_in": f"Pin {p_in}({pad_in.symbol_name})={n_in}",
@@ -901,7 +1069,14 @@ def discover_ic_tasks(
                     "load_caps_in": caps_in,
                     "load_caps_out": caps_out,
                     "parallel_feedback_resistors": fb_res,
-                })
+                    "deterministic_xtal_flag": xtal_flag,
+                    "baseline_note": xtal_note,
+                }
+                if dnp_in or dnp_out:
+                    xtal_entry["excluded_dnp_caps"] = [
+                        f"{c['designator']}({c['value'] or 'DNP'})" for c in (dnp_in + dnp_out)
+                    ]
+                tasks.append(xtal_entry)
 
     # USB 2.0 D+/D- differential data pair (USB_DP/USB_DM, UD+/UD-, D+/D-, DP/DM)
     usb_pair_map: dict[str, tuple[str, Any]] = {}
@@ -1257,6 +1432,7 @@ def discover_board(snapshot: ProjectSnapshot, baselines: EngineeringBaselines | 
         "ics": ics_overview,
         "usb_typec_checks": discover_usb_typec_checks(snapshot),
         "i2c_bus_checks": discover_i2c_bus_checks(snapshot),
+        "uart_link_checks": discover_uart_link_checks(snapshot),
         "keepout_audits": compact_keepouts,
         "warnings": list(snapshot.warnings),
     }
@@ -1509,6 +1685,21 @@ def diff_audit_snapshots(
         elif bf not in i2c_bad and af in i2c_bad:
             regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
         elif af in i2c_bad:
+            remaining_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+
+    b_uart = {u["task_id"]: u for u in discover_uart_link_checks(before_snapshot)}
+    a_uart = {u["task_id"]: u for u in discover_uart_link_checks(after_snapshot)}
+    uart_bad = {"SUSPECT_TX_TO_TX_CONFLICT", "SUSPECT_RX_TO_RX_CONFLICT"}
+    for tid in sorted(set(b_uart) | set(a_uart)):
+        bf = (b_uart.get(tid) or {}).get("deterministic_uart_flag")
+        af = (a_uart.get(tid) or {}).get("deterministic_uart_flag")
+        if bf != af:
+            interface_changes.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        if bf in uart_bad and af == "NORMAL_CROSS_LINK":
+            resolved_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
+        elif bf not in uart_bad and af in uart_bad:
+            regressed_flags.append({"task_id": tid, "before_flag": bf or "ABSENT", "after_flag": af})
+        elif af in uart_bad:
             remaining_flags.append({"task_id": tid, "before_flag": bf, "after_flag": af})
 
     # 4. Physical keepout zone intrusion deltas (ignore outer board pour boundary stubs)

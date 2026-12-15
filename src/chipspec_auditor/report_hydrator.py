@@ -301,6 +301,7 @@ def hydrate_audit_report(
 def hydrate_report_file(draft_path: Path, out_path: Path, pdf_dir: Path) -> dict[str, Any]:
     data = json.loads(draft_path.read_text(encoding="utf-8-sig"))
     hydrated, summary = hydrate_audit_report(data, pdf_dir)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(hydrated, ensure_ascii=False, indent=2), encoding="utf-8")
     summary["output"] = str(out_path)
     return summary

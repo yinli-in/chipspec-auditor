@@ -46,9 +46,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": (
             "Zero-hardcoding whole-board discovery for an .eprj3 folder, .epro2 archive, or .json board snapshot. "
             "Returns every IC with auto-discovered audit task IDs (power decoupling with DNP exclusion & ferrite-bead "
-            "analog supply tracing, internal regulator caps, reset/enable/boot, SPI Flash /WP /HOLD /CS, USB D+/D-, "
-            "CAN/RS485 multi-hop termination, crystal pairs), board-level USB-C CC1/CC2 and I2C pull-up checks, "
-            "exact circular/polygon/rectangular keepout zone audits, and engineering layout baselines."
+            "analog supply tracing, charge-pump flying/storage caps, internal regulator caps, reset/enable/boot, "
+            "SPI Flash /WP /HOLD /CS, USB D+/D-, CAN/RS485 multi-hop termination, passive crystal load-cap balance), "
+            "board-level USB-C CC1/CC2, I2C pull-up, and UART TX/RX cross-link checks, exact circular/polygon/rectangular "
+            "keepout zone audits, and engineering layout baselines."
         ),
         "inputSchema": {
             "type": "object",
@@ -318,6 +319,7 @@ def _handle_hydrate_audit_report(args: dict[str, Any]) -> dict[str, Any]:
     if isinstance(args.get("draft_report"), dict):
         hydrated, summary = hydrate_audit_report(args["draft_report"], pdf_dir)
         if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(hydrated, ensure_ascii=False, indent=2), encoding="utf-8")
             summary["output"] = str(out_path)
             return summary

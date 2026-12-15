@@ -1271,6 +1271,95 @@ class TestDiscoveryAndKeepout(unittest.TestCase):
         self.assertEqual(by_t["U3_PIN2_VP_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
         self.assertEqual(by_t["U3_PIN6_VN_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
 
+    def test_round10_uart_tx_tx_conflict_xtal_load_cap_anomalies_and_shared_rail_isolation(self) -> None:
+        """Round 10: UART TX-TX/RX-RX/series-R cross-link, crystal load-cap missing/asymmetric/mismatch/oversized/DNP, and shared-rail multi-IC decoupling isolation."""
+        from chipspec_auditor.discovery import diff_audit_snapshots
+
+        # 1. UART TX-TX conflict (via 22R series resistor!), RX-RX conflict, normal cross-link, and CAN_TX non-false-positive
+        def _make_uart_board(fixed: bool) -> ProjectSnapshot:
+            u_mcu = ComponentInfo(
+                primitive_id="u1", designator="U1", manufacturer_part="GENERIC_MCU", kind="IC",
+                pads={
+                    "1": PadInfo("1", "V33", 0.0, 0.0, 1, "cli_rotated", "VDD"),
+                    "2": PadInfo("2", "GND", 0.0, 20.0, 1, "cli_rotated", "GND"),
+                    "9": PadInfo("9", "UART_A", 0.0, 40.0, 1, "cli_rotated", "PA9/USART1_TX"),
+                    "10": PadInfo("10", "UART_B", 0.0, 60.0, 1, "cli_rotated", "PA10/USART1_RX"),
+                    "11": PadInfo("11", "CAN_TX_NET", 0.0, 80.0, 1, "cli_rotated", "CAN_TX"),
+                },
+            )
+            u_usb = ComponentInfo(
+                primitive_id="u2", designator="U2", manufacturer_part="GENERIC_USB_UART", kind="IC",
+                pads={
+                    "1": PadInfo("1", "V33", 315.0, 0.0, 1, "cli_rotated", "VCC"),  # 315mil = 8.0mm from U1!
+                    "2": PadInfo("2", "GND", 315.0, 20.0, 1, "cli_rotated", "GND"),
+                    "3": PadInfo("3", "UART_B" if fixed else "UART_A_R", 315.0, 40.0, 1, "cli_rotated", "TXD"),
+                    "4": PadInfo("4", "UART_A_R" if fixed else "UART_B", 315.0, 60.0, 1, "cli_rotated", "RXD"),
+                    "5": PadInfo("5", "CAN_TX_NET", 315.0, 80.0, 1, "cli_rotated", "CANTX"),
+                },
+            )
+            r_ser = ComponentInfo(
+                primitive_id="rs1", designator="R1", value_raw="22R", kind="RES",
+                pads={"1": PadInfo("1", "UART_A", 100.0, 40.0, 1), "2": PadInfo("2", "UART_A_R", 140.0, 40.0, 1)},
+            )
+            # Shared-rail isolation test: C1 is 1.0mm (40mil) from U1.VDD, but 7.0mm (275mil) from U2.VCC!
+            c_u1 = _cap("C1", "100nF", "V33", "GND", 40.0, 0.0)
+            return ProjectSnapshot("uart_board", "/tmp/ub.json", "json_snapshot", [u_mcu, u_usb, r_ser, c_u1])
+
+        snap_bad = _make_uart_board(False)
+        snap_ok = _make_uart_board(True)
+        disc_bad = discover_board(snap_bad)
+        u_by_id = {u["task_id"]: u for u in disc_bad["uart_link_checks"]}
+        # CAN_TX must NOT appear in uart_link_checks
+        self.assertFalse(any("CAN" in tid for tid in u_by_id))
+        self.assertEqual(u_by_id["UART_UART_A_LINK"]["deterministic_uart_flag"], "SUSPECT_TX_TO_TX_CONFLICT")
+        self.assertEqual(u_by_id["UART_UART_A_LINK"]["series_resistors"], ["R1(22R)"])
+        self.assertEqual(u_by_id["UART_UART_B_LINK"]["deterministic_uart_flag"], "SUSPECT_RX_TO_RX_CONFLICT")
+
+        # Shared-rail multi-IC decoupling isolation: U1 passes (1.02mm), U2 MUST EXCEEDS_BASELINE (6.99mm)
+        ctx_sh = inspect_ic_context(snap_bad, ["U1", "U2"])
+        by_ic = {ic["designator"]: {t["task_id"]: t for t in ic["discovered_tasks"]} for ic in ctx_sh["ics"]}
+        self.assertEqual(by_ic["U1"]["U1_PIN1_VDD_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "WITHIN_BASELINE")
+        self.assertEqual(by_ic["U2"]["U2_PIN1_VCC_DECOUPLING"]["layout_baseline"]["deterministic_layout_flag"], "EXCEEDS_BASELINE")
+
+        # diff_audit_snapshots resolves both UART conflicts when fixed
+        diff_u = diff_audit_snapshots(snap_bad, snap_ok)
+        resolved_ids = {r["task_id"] for r in diff_u["resolved_flags"]}
+        self.assertIn("UART_UART_A_LINK", resolved_ids)
+        self.assertIn("UART_UART_B_LINK", resolved_ids)
+
+        # 2. Passive crystal load-cap anomalies: balanced, asymmetric-missing, value-mismatch, oversized (>=1nF), missing-both w/ DNP
+        def _xtal_flag(cap_in_val: str | None, cap_out_val: str | None, *, dnp_in: bool = False) -> dict:
+            u = ComponentInfo(
+                primitive_id="ux", designator="U1", manufacturer_part="GENERIC_MCU", kind="IC",
+                pads={
+                    "5": PadInfo("5", "XI", 0.0, 0.0, 1, "cli_rotated", "OSC_IN"),
+                    "6": PadInfo("6", "XO", 0.0, 20.0, 1, "cli_rotated", "OSC_OUT"),
+                    "7": PadInfo("7", "GND", 0.0, 40.0, 1, "cli_rotated", "GND"),
+                },
+            )
+            x1 = ComponentInfo(
+                primitive_id="x1", designator="Y1", value_raw="8MHz", kind="XTAL",
+                pads={"1": PadInfo("1", "XI", 40.0, 0.0, 1), "2": PadInfo("2", "XO", 40.0, 20.0, 1)},
+            )
+            comps = [u, x1]
+            if cap_in_val:
+                c = _cap("C_IN", cap_in_val, "XI", "GND", 60.0, 0.0)
+                c.dnp = dnp_in
+                comps.append(c)
+            if cap_out_val:
+                comps.append(_cap("C_OUT", cap_out_val, "XO", "GND", 60.0, 20.0))
+            sp = ProjectSnapshot("xt", "/tmp/xt.json", "json_snapshot", comps)
+            ctx = inspect_ic_context(sp, ["U1"])
+            return {t["task_id"]: t for t in ctx["ics"][0]["discovered_tasks"]}["U1_HSE_OSC_XTAL_OSC"]
+
+        self.assertEqual(_xtal_flag("20pF", "20pF")["deterministic_xtal_flag"], "XTAL_LOAD_CAPS_BALANCED")
+        self.assertEqual(_xtal_flag("20pF", None)["deterministic_xtal_flag"], "XTAL_LOAD_CAP_ASYMMETRIC_MISSING_ONE_SIDE")
+        self.assertEqual(_xtal_flag("18pF", "47pF")["deterministic_xtal_flag"], "XTAL_LOAD_CAP_VALUE_MISMATCH")
+        self.assertEqual(_xtal_flag("100nF", "20pF")["deterministic_xtal_flag"], "XTAL_LOAD_CAP_OVERSIZED")
+        res_dnp_xtal = _xtal_flag("20pF DNP", None, dnp_in=True)
+        self.assertEqual(res_dnp_xtal["deterministic_xtal_flag"], "XTAL_LOAD_CAP_MISSING_BOTH")
+        self.assertTrue(res_dnp_xtal["excluded_dnp_caps"][0].startswith("C_IN("))
+
 
 if __name__ == "__main__":
     unittest.main()
